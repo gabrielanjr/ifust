@@ -3,8 +3,6 @@
 Run with:  python -m unittest discover -s tests -v
 """
 
-from __future__ import annotations
-
 import sys
 import unittest
 from datetime import date

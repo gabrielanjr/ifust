@@ -1,201 +1,236 @@
-# Multi-factor stress test: spot / borrow / spot+borrow
+# Multi-factor stress test — 股票 + 股指期货 / stock + index futures
 
-一个单文件、零依赖（只用标准库）的投资组合压力测试脚本，覆盖 A 股现货 + 股指期货对冲组合。
+English first, 中文在后。英文精简版可单独看 [README_en.md](README_en.md)。
 
-**所有输入参数都写在 `portfolio_stress.py` 顶部的 `CONFIG` 块里，不需要任何外部 JSON 文件。**
+一个单文件、零依赖的测算工具：把 A 股现货 + IH/IF/IC/IM 空头的组合，在 **spot**、**borrow**、
+**spot + borrow** 三类冲击下重新估值，并把每个超过损失阈值的场景标出来。
 
-- `portfolio_stress.py` —— 全部逻辑（参数块、组合建模、情景库、P&L 归因、报告输出、CLI）
-- `tests/test_portfolio_stress.py` —— 28 个验收测试（区间边界、公式、分解恒等式、情景总数、报告写入、内嵌配置可跑）
-- `outputs/<run>/` —— 每次运行产出的 `scenario_results.csv` / `summary.json` / `report.md`（不进 git）
-- `samples/stress_report_20261209_105910.md` —— 内置 CONFIG 的样例 `report.md`，不跑代码也能看输出长什么样
+`portfolio_stress.py` · Python 3.6+ · 仅标准库 · 28 项测试 · 1,689 个情景
 
-## 快速开始
+---
+
+## Part 1 — English
+
+### 1. Overview
+
+Linear factor model, no instrument-level re-pricing:
+
+| P&L source | Formula | Driver |
+|---|---|---|
+| Delta P&L | `Delta_bucket × spot move` | price shock per bucket |
+| Borrow P&L | `borrow × borrow move × 10,000` | annualised borrow-rate shock (absolute bp) |
+| Total | Delta + Borrow | — |
+
+```
+borrow       = -notional / 10,000 × dte / 365                      (USD)
+Delta_bucket = stock_bucket + mapped futures notional  (IH→SSE50, IF→CSI300, IC→CSI500, IM→CSI1000)
+Net delta bias = stock inventory + sum(index futures notional)
+```
+
+`SMALL` is cash-only (no futures map to it), so a small-cap dislocation is pure delta.
+Entry points: `CONFIG`, `build_portfolio()`, `build_spot_scenarios()`, `build_borrow_scenarios()`,
+`run_stress()`, `write_reports()`.
+
+### 2. Usage
 
 ```powershell
 cd D:\quant\portfolio_stress
-
-# 先改文件顶部的 CONFIG 块，然后：
-python portfolio_stress.py --out outputs\demo      # 跑 1,689 个情景并写三份报告
-python portfolio_stress.py                          # 同样跑全量，落到 outputs\stress_<时间戳>\
-python portfolio_stress.py --no-files               # 只打印控制台，不写文件
-
-# 临时改一两个字段、不动代码
-python portfolio_stress.py --valuation-date 2026-12-10 `
-  --futures "IH=-25000000,IF=-45000000,IC=-20000000,IM=-10000000" `
-  --threshold-pct 4 --borrow-set core --out outputs\tweak
-
-python -m unittest discover -s tests -v
+python portfolio_stress.py --out outputs\demo     # 1,689 scenarios + 3 files
+python portfolio_stress.py --no-files             # console only
+python portfolio_stress.py --help                 # every CONFIG field as a flag
 ```
 
-## 改参数：只改文件顶部 `CONFIG`
+For a normal run only the `CONFIG` block at the top of the file is edited:
 
-```python
-CONFIG: dict[str, Any] = {
-    "valuation_date": "2026-12-09",          # 也可以写 date(2026, 12, 9)
-    "expiries": {
-        "M1": "2026-12-18",   # 9 天   -> 2W
-        "M2": "2027-01-15",   # 37 天  -> 1M
-        "Q1": "2027-03-19",   # 100 天 -> 3M
-        "Q2": "2027-06-18",   # 191 天 -> 6M
-    },
-    "stock_inventory": 100_000_000,
-    "futures_notional": {"IH": -20_000_000, "IF": -50_000_000,
-                         "IC": -20_000_000, "IM": -10_000_000},
-    "allocation": {"SSE50": 0.30, "CSI300": 0.30, "CSI500": 0.20, "CSI1000": 0.10},
-    "stress_threshold_usd": 5_000_000,
-}
-```
+| Key | Meaning | Default |
+|---|---|---|
+| `valuation_date` | 测算日 | `2026-12-09` |
+| `expiries` | M1/M2/Q1/Q2, must increase | 2026-12-18 … 2027-06-18 |
+| `stock_inventory` | target stock inventory, USD | 100,000,000 |
+| `futures_notional` | IH/IF/IC/IM, negative = short | −20m / −50m / −20m / −10m |
+| `allocation` | four weights; SMALL = 1 − sum; omit ⇒ 20% each | 30/30/20/10 |
+| `tenor_by_index` | curve per contract | IH→M1, IF→M2, IC→Q1, IM→Q2 |
+| `stress_threshold_usd` | loss threshold (or `stress_threshold_pct`) | 5 m (5% of stock) |
 
-紧跟其后的 `BORROW_SET` / `COMBINED` 控制情景范围（`full`/`core`、`grid`/`core`/`none`）。
+Tests: `python -m unittest discover -s tests -v` → 28 OK.
 
-字段说明见下表；`tenor_by_index` 默认不写即可（`IH→M1, IF→M2, IC→Q1, IM→Q2`）。
+### 3. Scenarios
 
-| 字段 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `valuation_date` | `"YYYY-MM-DD"` 或 `date` | ✅ | 测算日 |
-| `expiries` | `{M1,M2,Q1,Q2: 日期}` | ✅ | 四个到期日，必须 `M1 <= M2 <= Q1 <= Q2` 且都晚于测算日 |
-| `stock_inventory` | float | ✅ | 目标股票库存（USD），必须 > 0 |
-| `futures_notional` | `{IH,IF,IC,IM: float}` | | 股指期货名义金额（USD），负数为空头对冲；缺省为 0 |
-| `allocation` | `{SSE50,CSI300,CSI500,CSI1000,SMALL: float}` | | 股票库存分配比例 |
-| `tenor_by_index` | `{IH,IF,IC,IM: M1..Q2}` | | 每个品种挂在哪条到期曲线上，缺省 `IH→M1, IF→M2, IC→Q1, IM→Q2` |
-| `stress_threshold_usd` | float | | 损失阈值（USD），缺省 = 5% × 股票库存 |
-| `stress_threshold_pct` | float | | 以股票库存百分比给阈值（如 `5` 表示 5%），与上一字段二选一 |
+Spot (9), same move on all buckets except the last three:
 
-分配比例的规则：
+| Scenario | SSE50 | CSI300 | CSI500 | CSI1000 | SMALL |
+|---|---:|---:|---:|---:|---:|
+| Rally small / large / severe | +5 / +10 / +30% | +5 / +10 / +30% | +5 / +10 / +30% | +5 / +10 / +30% | +5 / +10 / +30% |
+| Selloff small / large / severe | −5 / −10 / −30% | same | same | same | same |
+| Small-cap dislocation | −2% | −5% | −10% | −15% | −25% |
+| Stimulus rally | +5% | +10% | +10% | +15% | +20% |
+| Stock crisis | −20% | −25% | −30% | −35% | −40% |
 
-1. 不写 `allocation` → 五个桶各 20%（Small Caps 也拿 20%）——"默认平均分布"的字面实现；
-2. 只写四个指数权重 → `Small Caps = 100% - 四者之和`；
-3. 五个都写 → 必须合计 1.0，否则报错。
+Borrow = A × B × C: parallel up/down ±5/10/15% on IH/IF/IC/IM; term shapes (flatten 1.5/1.3/1.2/1.0,
+steepen 1.0/1.2/1.3/1.5, butterfly 1.0/1.5/1.5/1.0, concave butterfly 1.5/1.0/1.0/1.5, front-end
+2.0/1.5/1.0/1.0, back-end 1.0/1.0/1.5/2.0 on M1/M2/Q1/Q2); index bias (large 1.5/1.3/1.0/1.0,
+small 1.0/1.0/1.3/1.5, divergence 1.0/1.0/−1.0/−1.0). `full` = 168 scenarios, `core` = 6.
 
-四者之和 > 100% 或任一权重为负都会抛出 `StressInputError`，不会静默修正。
+Tenor bucket: `<15` 2W · `15–44` 1M · `45–74` 2M · `75–104` 3M · `105–194` 6M · `≥195` 9M.
+Combined: 9 × 168 = 1,512 (grid) ⇒ **1,689** in total.
 
-## 公式与口径（重要）
+### 4. Reading the results
 
-```
-stock_b      = stock_inventory × allocation_b
-delta_b      = stock_b + futures_notional_b          # 空头期货为负 delta
-net_delta    = Σ delta_b                             # = target net delta bias
+| Worst of | Scenario | Total P&L |
+|---|---|---:|
+| Spot | `SPOT-SMALL-CAP-DISLOCATION` | −1,700,000 |
+| Borrow | `BOR-A-DOWN-SEVERE-BACK-SMALL` | −4,791,781 |
+| Combined / overall | `SPOT-SMALL-CAP-DISLOCATION__BOR-A-DOWN-SEVERE-BACK-SMALL` | −6,491,781 (6.5% of stock, **BREACH**) |
 
-dte_t        = expiry_t - valuation_date             # 自然日
-borrow_i     = -notional_i / 10,000 × dte_i / 365
-borrow_move_i = parallel × term_multiplier(tenor_i) × index_multiplier(contract_i)
+13 of 1,689 scenarios lose more than USD 5,000,000. `worst_overall` = single worst scenario;
+`worst_by_family` = worst spot-only / borrow-only / combined; `breaches` = every scenario above the
+threshold (worst 20 listed); `loss_pct_of_stock` = loss vs stock inventory. Every result decomposes
+into delta by bucket and borrow by contract/tenor.
 
-delta_pnl    = Σ delta_b × spot_move_b
-borrow_pnl   = Σ borrow_i × borrow_move_i × 10,000
-total_pnl    = delta_pnl + borrow_pnl
-```
+### 5. Outputs
 
-**`borrow` 的口径**：按你给的公式，`borrow = -notional/10,000 × dte/365` 在数值上等于
-**1bp 利率变动对应的 P&L**（DV01），因为 `notional × 1bp × dte/365 = notional/10,000 × dte/365`。
-所以 `borrow move` 是**年化借券费率的绝对变化**（小数），`×10,000` 把它换算成 bp：
-
-```
-borrow_pnl = DV01 × (move × 10,000 bp) = notional × dte/365 × move
-```
-
-举例：`notional = -20,000,000`（空头）、`dte = 9`、`borrow move = +5%`：
-
-```
-borrow      = 20,000,000/10,000 × 9/365 = 49.3151
-borrow_pnl  = 49.3151 × 0.05 × 10,000 = +24,658 USD
-等价手算     = 20,000,000 × 5% × 9/365 = +24,658 USD
-```
-
-即 `+5%` 读作 **+500bp 的费率跳升**。这是很重的冲击，但和 A 股借券费率的量级（年化 1%~10%）配合起来仍可用；如果要改成"相对基础费率的百分比变动"，见文末"扩展"。
-
-符号约定：
-
-- 期货名义为负 = 空头；空头 `borrow > 0`，**费率上升赚钱**；
-- `delta` 保留头寸符号，空头期货 delta 为负，**上涨亏钱**；
-- 组合净 delta = 0 时，平行 `Rally` / `Selloff` 的 delta P&L 恰为 0（demo 即如此），
-  但结构性情景（小盘杀跌、刺激上涨、股灾）仍会亏钱——这正是该项压力测试要看的东西。
-
-## 情景库
-
-**Spot（9 个，`build_spot_scenarios`）**
-
-| ID | 冲击 |
-|---|---|
-| `SPOT-RALLY-SMALL/LARGE/SEVERE` | 全部桶 +5% / +10% / +30% |
-| `SPOT-SELLOFF-SMALL/LARGE/SEVERE` | 全部桶 -5% / -10% / -30% |
-| `SPOT-SMALL-CAP-DISLOCATION` | -2% / -5% / -10% / -15% / -25% |
-| `SPOT-STIMULUS-RALLY` | +5% / +10% / +10% / +15% / +20% |
-| `SPOT-STOCK-CRISIS` | -20% / -25% / -30% / -35% / -40% |
-
-**Borrow（168 个 = A × B × C）**
-
-- **A 平行**（6）：`UP/DOWN × small/large/severe` = ±5% / ±10% / ±15%
-- **B 期限结构**（6，乘在平行冲击上）：
-
-  | 形状 | M1 | M2 | Q1 | Q2 |
-  |---|---:|---:|---:|---:|
-  | Flattener | 1.5× | 1.3× | 1.2× | 1.0× |
-  | Steepener | 1.0× | 1.2× | 1.3× | 1.5× |
-  | Butterfly | 1.0× | 1.5× | 1.5× | 1.0× |
-  | Concave butterfly | 1.5× | 1.0× | 1.0× | 1.5× |
-  | Front-end shock | 2.0× | 1.5× | 1.0× | 1.0× |
-  | Back-end shock | 1.0× | 1.0× | 1.5× | 2.0× |
-
-- **C 指数偏置**（3，乘在平行冲击上）：
-
-  | 偏置 | IH | IF | IC | IM |
-  |---|---:|---:|---:|---:|
-  | Large-cap amplification | 1.5× | 1.3× | 1.0× | 1.0× |
-  | Small-cap amplification | 1.0× | 1.0× | 1.3× | 1.5× |
-  | Large-small divergence | 1.0× | 1.0× | -1.0× | -1.0× |
-
-  三类可任意组合：`A + B`、`A + C`、`A + B + C`。
-
-**Combined**：9 个 spot × 168 个 borrow = 1,512 个 spot+borrow 情景。
-
-总数：9 + 168 + 1,512 = **1,689**。`--borrow-set core` 只跑 6 个平行冲击（总数 69），
-`--combined core` 让组合情景只用 6 个平行冲击，`--combined none` 关闭组合情景。
-
-## 输出
-
-- 控制台：组合与 delta 表、到期曲线、borrow leg 表、9 个 spot 情景全表、borrow/combined 最差 12 个、突破阈值的汇总
-- `scenario_results.csv`：全部情景 × 全部字段（每个桶的 spot、每个品种的 borrow move、delta/borrow/total P&L、loss、是否突破）
-- `summary.json`：组合快照、各 family 最差情景、阈值设置、突破前 20 名
-- `report.md`：便于贴进日报的 Markdown 表格版
-
-`samples/stress_report_20261209_105910.md` 是内置 CONFIG 跑出来的样例 `report.md`（8 KB / 105 行），
-不需要装 Python 就能看到报告长什么样；`scenario_results.csv` 有 500 KB，没有进库。
-
-## 内置 CONFIG 的结果（stock 100m / futures -100m / 阈值 5m）
-
-净 delta 恰为 0，所以平行涨跌不产生 P&L：
-
-| 情景 | delta P&L | 说明 |
+| File | Demo size | Content |
 |---|---:|---|
-| Small-cap dislocation | -1,700,000 | SSE50 +10m×-2%、CSI300 -20m×-5%、SMALL +10m×-25% |
-| Stock crisis | -1,000,000 | 小盘 -40% 的亏损被 CSI300 空头的 -25% 抵消大半 |
-| Stimulus rally | +500,000 | 小盘 +20% 跑赢被低配的指数空头 |
-| Rally/Selloff ×6 | 0 | 净 delta = 0 |
+| `scenario_results.csv` | 500 KB, 1,689 × 19 | every scenario: ids, tags, 5 spot moves, 4 borrow moves, P&L, loss, breach |
+| `summary.json` | 6 KB | settings, portfolio, counts, worst_by_family, worst_overall, breaches |
+| `report.md` | 8 KB | portfolio, curve, legs, spot table, worst 20 borrow / combined, breach list |
 
-Borrow 最差为 `BOR-A-DOWN-SEVERE-BACK-SMALL`：-4,791,781 USD（费率 -15%，后端 1.5×/2×、IC/IM 再 1.3×/1.5×）。
+Sample: `samples/stress_report_20261209_105910.md`.
 
-1,689 个情景中 13 个突破 5m 阈值，最差为
-`SPOT-SMALL-CAP-DISLOCATION__BOR-A-DOWN-SEVERE-BACK-SMALL`：-6,491,781（-6.5% of stock）。
+### 6. Design decisions
 
-## 扩展
+Absolute (not relative) borrow shocks because there is no borrow-level input; delta netted per
+bucket (five factors, explainable); borrow scaled by dte/365 with no discounting so the formula
+reconciles by hand; threshold defaults to 5% of stock; history replay is a deliberate
+`NotImplementedError` placeholder; stdlib only, Python 3.6+; all files UTF-8 **without BOM**.
 
-1. **加借券费率水平**：现在模型只含 DV01，不含"当前费率"。若要 `borrow_pnl = notional × level × dte/365 × move`
-   （move 变成相对费率的百分比），只需在 `build_portfolio` 里加一个 `borrow_level` 字段，并在
-   `evaluate` 中把 `leg.borrow * move * 10,000` 换成 `leg.notional * level[leg.contract] * leg.dte_days/365 * move`，
-   同时把 `BORROW_PARALLEL` 里的绝对冲击改成相对倍数。改动不超过 20 行，接口不用动。
-2. **Historical replay**：`run_history_replay()` 是唯一的占位函数（`NotImplementedError`），因为窗口、现货序列、
-   借券曲线到四个合约的映射都还没定。补上后走同一个 `Scenario` / `ScenarioResult` 管线即可，报告代码不用改。
-3. **加新情景**：往 `SPOT_SHAPES` 或 `build_borrow_scenarios` 里加一条，计数与报告会自动跟上。
+---
 
-## 测试覆盖
+## Part 2 — 中文
 
-`python -m unittest discover -s tests -v` —— 28 项全绿，覆盖：
+### 1. 这是什么
 
-- tenor bucket 六个半开区间边界（14/15、44/45、74/75、104/105、194/195）
-- 分配比例三种规则 + 超配/负值报错
-- `borrow` 公式、`dte`、默认 tenor 映射（IH→M1…IM→Q2）
-- 到期日必须递增且晚于测算日、未知品种报错
-- 情景计数（9 / 6 / 168 / 69 / 1,689）与 scenario_id 唯一性
-- delta P&L、borrow P&L、B/C 乘数、分解恒等式（分桶之和 = 合计）、阈值突破标记
-- 三份报告能落盘且 JSON 内容自洽
-- 文件顶部 `CONFIG` 可直接构建组合、`main(["--no-files"])` 返回 0（内嵌配置跑得通）
+把组合抽象成**线性因子模型**，不对个股重新定价，只算三个 P&L：
+
+| P&L 来源 | 公式 | 驱动 |
+|---|---|---|
+| Delta P&L | `Delta_bucket × spot move` | 各桶价格冲击 |
+| Borrow P&L | `borrow × borrow move × 10,000` | 借券费率冲击（绝对 bp） |
+| 合计 | Delta + Borrow | — |
+
+```
+borrow       = -期货名义 / 10,000 × (到期日 - 测算日) / 365        （USD）
+Delta_bucket = 该桶股票库存 + 映射到该桶的期货名义（IH→SSE50，IF→CSI300，IC→CSI500，IM→CSI1000）
+Target net delta bias = 股票库存 + 四个期货名义之和
+```
+
+Small Caps 只有现货、没有对应期货，所以小盘杀跌全靠 delta 体现。主要入口：`CONFIG`、
+`build_portfolio()`、`build_spot_scenarios()`、`build_borrow_scenarios()`、`run_stress()`、
+`write_reports()`。
+
+### 2. 怎么用
+
+```powershell
+cd D:\quant\portfolio_stress
+python portfolio_stress.py --out outputs\demo     # 跑 1,689 个情景并写三份报告
+python portfolio_stress.py --no-files             # 只打印控制台
+python portfolio_stress.py --help                 # CONFIG 里每个字段都对应一个命令行参数
+```
+
+日常只需要改文件顶部的 `CONFIG`：
+
+| 字段 | 含义 | 默认 |
+|---|---|---|
+| `valuation_date` | 测算日 | `2026-12-09` |
+| `expiries` | M1/M2/Q1/Q2 四个到期日，必须递增 | 2026-12-18 … 2027-06-18 |
+| `stock_inventory` | 目标股票库存 USD | 100,000,000 |
+| `futures_notional` | IH/IF/IC/IM 名义，负数 = 空头 | −20m / −50m / −20m / −10m |
+| `allocation` | 四个权重，SMALL = 1 − 之和；不写则五个桶各 20% | 30/30/20/10 |
+| `tenor_by_index` | 每个品种挂哪条曲线 | IH→M1，IF→M2，IC→Q1，IM→Q2 |
+| `stress_threshold_usd` | 损失阈值（也可写 `stress_threshold_pct`） | 5m（股票的 5%） |
+
+只改一两个字段、不动代码：`--futures "IH=-25000000,..."`、`--threshold-pct 4`、
+`--borrow-set core` 等。测试：`python -m unittest discover -s tests -v`，28 项全绿。
+
+### 3. 情景定义
+
+**Spot（9 个）** —— 前六个对所有桶同比例，后三个按桶单独给：
+
+| 情景 | SSE50 | CSI300 | CSI500 | CSI1000 | Small Cap |
+|---|---:|---:|---:|---:|---:|
+| Rally 小 / 大 / 严重 | +5% / +10% / +30% | +5% / +10% / +30% | +5% / +10% / +30% | +5% / +10% / +30% | +5% / +10% / +30% |
+| Selloff 小 / 大 / 严重 | −5% / −10% / −30% | 同上 | 同上 | 同上 | 同上 |
+| 小盘杀跌 | −2% | −5% | −10% | −15% | −25% |
+| 刺激上涨 | +5% | +10% | +10% | +15% | +20% |
+| 股市危机 | −20% | −25% | −30% | −35% | −40% |
+
+**Borrow（A × B × C）**：
+
+| 模块 | 变体 | 作用方式 |
+|---|---|---|
+| A 平行 | 上/下 × 小/大/严重 = ±5% / ±10% / ±15% | IH/IF/IC/IM 同时同幅 |
+| B 期限结构 | 变平、变陡、蝶式、凹蝶式、前端、后端 | 在 A 的基础上给 M1/M2/Q1/Q2 乘 1.5/1.3/1.2/1.0、1.0/1.2/1.3/1.5、1.0/1.5/1.5/1.0、1.5/1.0/1.0/1.5、2.0/1.5/1.0/1.0、1.0/1.0/1.5/2.0 |
+| C 品种偏差 | 大盘放大、小盘放大、大小盘分化 | 在基础冲击上给 IH/IF/IC/IM 乘 1.5/1.3/1.0/1.0、1.0/1.0/1.3/1.5、1.0/1.0/−1.0/−1.0 |
+
+三类可组合：`--borrow-set full`（默认）= 6 × 7 × 4 = **168** 个借券情景，`core` = 只跑 6 个平行。
+
+Tenor bucket（到期日 − 测算日，天）：`<15` 2W · `15–44` 1M · `45–74` 2M · `75–104` 3M ·
+`105–194` 6M · `≥195` 9M。
+
+**Combined**：`--combined grid`（默认）= 9 × 168 = **1,512**；`core` = 9 × 6 = 54；`none` 关闭。
+默认口径合计 9 + 168 + 1,512 = **1,689** 个情景。
+
+### 4. 结果怎么读
+
+内置示例（股票 1 亿、期货 −1 亿、阈值 5m、净 delta 0）：
+
+| 最差 | 情景 | 合计 P&L |
+|---|---|---:|
+| 纯 Spot | `SPOT-SMALL-CAP-DISLOCATION` | −1,700,000 |
+| 纯 Borrow | `BOR-A-DOWN-SEVERE-BACK-SMALL` | −4,791,781 |
+| 组合 / 总体最差 | `SPOT-SMALL-CAP-DISLOCATION__BOR-A-DOWN-SEVERE-BACK-SMALL` | −6,491,781（股票的 6.5%，**BREACH**） |
+
+1,689 个情景里有 13 个亏损超过 500 万美元。四个关键指标：
+
+- **`worst_overall`**：单个最痛的情景，`loss = max(0, −total_pnl)`；
+- **`worst_by_family`**：纯 spot / 纯 borrow / 组合各自最差 —— 纯 spot 回答"股票崩盘单独亏多少"，
+  纯 borrow 回答"只有融资成本动会怎样"，组合才回答"两件事一起发生"；
+- **`breaches`**：所有 `loss > 阈值` 的情景，`breach_count` 是数量，列表给最差 20 个（含分解）；
+- **`loss_pct_of_stock`**：亏损占股票库存的比例，可直接和风险预算对比。
+
+每个结果还带 `delta_pnl_by_bucket`、`borrow_pnl_by_contract`、`borrow_pnl_by_tenor`，
+能看出是**哪条腿**在亏（分解之和 = 合计，测试里有断言）。
+
+### 5. 输出文件
+
+`--out DIR`（或默认 `outputs/stress_<时间戳>/`）写三个文件，均为 UTF-8 **无 BOM**：
+
+| 文件 | 示例大小 | 内容 |
+|---|---:|---|
+| `scenario_results.csv` | 约 500 KB，1,689 行 × 19 列 | 每个情景：id、family、标签、5 个 spot 冲击、4 个 borrow 冲击、delta/borrow/合计 P&L、loss、loss%、是否 breach —— 可直接在 Excel 里透视 |
+| `summary.json` | 6 KB | `settings`、`portfolio`（delta、四条 leg）、`counts`、`worst_by_family`、`worst_overall`、`breaches`（最差 20） |
+| `report.md` | 8 KB | 可直接阅读的报告：组合、到期曲线、借券腿、spot 表、最差 20 个 borrow、最差 20 个组合、突破清单 |
+
+现成样例：`samples/stress_report_20261209_105910.md`。
+
+### 6. 关键设计决策
+
+- **Borrow 冲击按绝对 bp 处理，不做相对变化。** 因为输入里没有借券费率水平，"+5% borrow"
+  只能理解为年化费率上移 500bp，所以 `borrow P&L = 名义 × dte/365 × move`；若要相对冲击，
+  得先加一个 borrow level 输入。
+- **Delta 按桶净额，不按合约拆分。** 现货和期货在五个桶内相抵，得到五个因子的 spot 敏感度，
+  汇报时好解释；桶内再细分只会增加噪音。
+- **借券 leg 只按 dte/365 缩放，不做贴现。** `borrow = −名义/10,000 × dte/365` 是题目口径，
+  手算能对上，避免折扣因子带来的口径争议。
+- **阈值默认股票的 5%。** 没给风险预算时也能直接跑出"是否突破"的结论；
+  可用 `stress_threshold_pct` / `--threshold-pct` 覆盖。
+- **History replay 是明确的占位。** `run_history_replay()` 抛 `NotImplementedError`：历史窗口、
+  现货序列、借券曲线到四个合约的映射都还没定，定了以后接同一个 `Scenario` / `ScenarioResult`
+  管线即可，报告代码不用改。
+- **单文件、只用标准库、支持 Python 3.6。** 不引入 pandas/numpy；3.7+ 用标准库 `dataclasses`，
+  3.6 用文件内置的最小 shim（`PORTFOLIO_STRESS_COMPAT_DATACLASS=1` 可在新 Python 上强制走 shim 做验证）。
+- **所有文件 UTF-8 无 BOM。** BOM 就是开头三个字节 `EF BB BF`；如果 `.py` 文件开头带上它，
+  Python 3.6 会报 `SyntaxError: invalid character`（编辑器里通常显示成奇怪的字符）。
+  PowerShell 5.1 的 `Set-Content -Encoding UTF8` 会自动加 BOM，改用
+  `[System.IO.File]::WriteAllText($p, $t, (New-Object System.Text.UTF8Encoding($false)))`，
+  或 `python -c "import io;p='f.py';d=io.open(p,encoding='utf-8-sig').read();io.open(p,'w',encoding='utf-8',newline='\n').write(d)"`。

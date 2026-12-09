@@ -28,7 +28,7 @@ P&L of one scenario::
 ``borrow_move_i`` is an **absolute** change of the annualised borrow rate in
 decimal form (``0.05`` = +500 bp), shaped by tenor and index overlays.  With
 the formulas above a +5% borrow shock produces
-``notional * dte/365 * 5%`` of P&L; see README.md, section "公式与口径".
+``notional * dte/365 * 5%`` of P&L; see README.md, section "Design decisions".
 
 Sign convention
 ---------------
@@ -47,44 +47,160 @@ Every portfolio input lives in the ``CONFIG`` block at the top of this file
     python portfolio_stress.py --help               # per-field overrides
 """
 
-from __future__ import annotations
-
 import argparse
 import copy
 import csv
 import json
+import os
 import sys
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+try:  # Python 3.7+ ships dataclasses; 3.6 needs the small shim below.
+    if os.environ.get("PORTFOLIO_STRESS_COMPAT_DATACLASS") == "1":
+        raise ImportError("compat dataclass requested")
+    from dataclasses import dataclass, field
+except ImportError:  # pragma: no cover - exercised on Python 3.6
+
+    _MISSING = object()
+
+    class _Field(object):
+        def __init__(self, default=_MISSING, default_factory=_MISSING):
+            self.default = default
+            self.default_factory = default_factory
+
+    def field(default=_MISSING, default_factory=_MISSING):
+        return _Field(default=default, default_factory=default_factory)
+
+    def dataclass(_cls=None, frozen=False):
+        """Minimal stand-in for ``dataclasses.dataclass`` (Python 3.6)."""
+
+        def wrap(cls):
+            names = list(getattr(cls, "__annotations__", {}))
+            defaults = {}
+            factories = {}
+            for name in names:
+                raw = cls.__dict__.get(name, _MISSING)
+                if isinstance(raw, _Field):
+                    if raw.default_factory is not _MISSING:
+                        factories[name] = raw.default_factory
+                    elif raw.default is not _MISSING:
+                        defaults[name] = raw.default
+                    else:
+                        raise TypeError(
+                            "field {!r} has no default".format(name)
+                        )
+                elif raw is not _MISSING:
+                    defaults[name] = raw
+                try:
+                    delattr(cls, name)
+                except AttributeError:
+                    pass
+
+            def __init__(self, *args, **kwargs):
+                if len(args) > len(names):
+                    raise TypeError(
+                        "{}() takes at most {} positional arguments ({} given)".format(
+                            cls.__name__, len(names), len(args)
+                        )
+                    )
+                values = dict(zip(names, args))
+                for key, value in kwargs.items():
+                    if key not in names:
+                        raise TypeError(
+                            "{}() got an unexpected keyword argument {!r}".format(
+                                cls.__name__, key
+                            )
+                        )
+                    if key in values:
+                        raise TypeError(
+                            "{}() got multiple values for argument {!r}".format(
+                                cls.__name__, key
+                            )
+                        )
+                    values[key] = value
+                for name in names:
+                    if name not in values:
+                        if name in factories:
+                            values[name] = factories[name]()
+                        elif name in defaults:
+                            values[name] = defaults[name]
+                        else:
+                            raise TypeError(
+                                "{}() missing required argument {!r}".format(
+                                    cls.__name__, name
+                                )
+                            )
+                    object.__setattr__(self, name, values[name])
+
+            def __repr__(self):
+                body = ", ".join(
+                    "{}={!r}".format(name, getattr(self, name)) for name in names
+                )
+                return "{}({})".format(cls.__name__, body)
+
+            def __eq__(self, other):
+                if other.__class__ is not cls:
+                    return NotImplemented
+                return all(
+                    getattr(self, name) == getattr(other, name) for name in names
+                )
+
+            def __ne__(self, other):
+                result = __eq__(self, other)
+                return result if result is NotImplemented else not result
+
+            def __hash__(self):
+                return hash(
+                    (cls.__name__,)
+                    + tuple(getattr(self, name) for name in names)
+                )
+
+            def _frozen_setattr(self, name, value):
+                raise AttributeError(
+                    "{!r} object is frozen".format(type(self).__name__)
+                )
+
+            cls.__init__ = __init__
+            cls.__repr__ = __repr__
+            cls.__eq__ = __eq__
+            cls.__ne__ = __ne__
+            if frozen:
+                cls.__hash__ = __hash__
+                cls.__setattr__ = _frozen_setattr
+                cls.__delattr__ = _frozen_setattr
+            return cls
+
+        if _cls is None:
+            return wrap
+        return wrap(_cls)
 
 # ===========================================================================
-#  EDIT HERE  /  参数都在这里改，不需要外部 json
+#  EDIT HERE  /  all inputs live here, no external json needed
 # ===========================================================================
 #  Only ``CONFIG`` has to be edited for a normal run.  Values accept a
 #  "YYYY-MM-DD" string or a ``date(...)`` object.
-CONFIG: dict[str, Any] = {
-    # 测算日 / valuation date
+CONFIG: Dict[str, Any] = {
+#  valuation date
     "valuation_date": "2026-12-09",
-    # 四个到期日 / four expiries, must satisfy M1 <= M2 <= Q1 <= Q2
+#  four expiries, must satisfy M1 <= M2 <= Q1 <= Q2
     "expiries": {
         "M1": "2026-12-18",  # 9 days  -> 2W bucket
         "M2": "2027-01-15",  # 37 days -> 1M bucket
         "Q1": "2027-03-19",  # 100 days -> 3M bucket
         "Q2": "2027-06-18",  # 191 days -> 6M bucket
     },
-    # 目标股票库存 USD / target stock inventory
+#  target stock inventory, USD
     "stock_inventory": 100_000_000,
-    # 股指期货名义金额 USD，负数为空头 / futures notional, negative = short
+#  futures notional, USD; negative = short
     "futures_notional": {
         "IH": -20_000_000,
         "IF": -50_000_000,
         "IC": -20_000_000,
         "IM": -10_000_000,
     },
-    # 股票库存分配 / stock allocation.  Small Caps may be omitted and then
+#  stock allocation.  Small Caps may be omitted and then
     # takes 1 - sum(four weights).  Omit "allocation" entirely for equal 20%
     # weights across all five buckets.
     "allocation": {
@@ -93,9 +209,9 @@ CONFIG: dict[str, Any] = {
         "CSI500": 0.20,
         "CSI1000": 0.10,
     },
-    # 每个品种挂哪条到期曲线 / optional, default IH->M1, IF->M2, IC->Q1, IM->Q2
+#  which curve each contract sits on / optional, default IH->M1, IF->M2, IC->Q1, IM->Q2
     # "tenor_by_index": {"IH": "M1", "IF": "M2", "IC": "Q1", "IM": "Q2"},
-    # 损失阈值 / stress threshold in USD; defaults to 5% of stock inventory.
+#  stress threshold in USD; defaults to 5% of stock inventory.
     # Use "stress_threshold_pct": 5 instead if you prefer a percentage.
     "stress_threshold_usd": 5_000_000,
 }
@@ -111,26 +227,26 @@ COMBINED = "grid"
 # Constants
 # ---------------------------------------------------------------------------
 
-INDEX_BUCKETS: tuple[str, ...] = ("SSE50", "CSI300", "CSI500", "CSI1000", "SMALL")
-STOCK_BUCKETS: tuple[str, ...] = INDEX_BUCKETS[:4]
+INDEX_BUCKETS: Tuple[str, ...] = ("SSE50", "CSI300", "CSI500", "CSI1000", "SMALL")
+STOCK_BUCKETS: Tuple[str, ...] = INDEX_BUCKETS[:4]
 SMALL_CAP = "SMALL"
 
-FUTURES_CONTRACTS: tuple[str, ...] = ("IH", "IF", "IC", "IM")
-CONTRACT_TO_BUCKET: dict[str, str] = {
+FUTURES_CONTRACTS: Tuple[str, ...] = ("IH", "IF", "IC", "IM")
+CONTRACT_TO_BUCKET: Dict[str, str] = {
     "IH": "SSE50",
     "IF": "CSI300",
     "IC": "CSI500",
     "IM": "CSI1000",
 }
 
-TENORS: tuple[str, ...] = ("M1", "M2", "Q1", "Q2")
-TENOR_BUCKETS: tuple[str, ...] = ("2W", "1M", "2M", "3M", "6M", "9M")
+TENORS: Tuple[str, ...] = ("M1", "M2", "Q1", "Q2")
+TENOR_BUCKETS: Tuple[str, ...] = ("2W", "1M", "2M", "3M", "6M", "9M")
 
 BORROW_PNL_SCALE = 10_000.0
 DEFAULT_THRESHOLD_PCT = 0.05  # 5% of stock inventory when no threshold is given
 
 # Parallel borrow shocks: (direction, size label, absolute rate move).
-BORROW_PARALLEL: tuple[tuple[str, str, float], ...] = (
+BORROW_PARALLEL: Tuple[Tuple[str, str, float], ...] = (
     ("UP", "small", 0.05),
     ("UP", "large", 0.10),
     ("UP", "severe", 0.15),
@@ -140,7 +256,7 @@ BORROW_PARALLEL: tuple[tuple[str, str, float], ...] = (
 )
 
 # Term-structure multipliers by tenor: code -> (label, {tenor: multiplier}).
-TERM_SHAPES: dict[str, tuple[str, dict[str, float]]] = {
+TERM_SHAPES: Dict[str, Tuple[str, Dict[str, float]]] = {
     "FLAT": ("Flattener", {"M1": 1.5, "M2": 1.3, "Q1": 1.2, "Q2": 1.0}),
     "STEEP": ("Steepener", {"M1": 1.0, "M2": 1.2, "Q1": 1.3, "Q2": 1.5}),
     "BFLY": ("Butterfly", {"M1": 1.0, "M2": 1.5, "Q1": 1.5, "Q2": 1.0}),
@@ -150,14 +266,14 @@ TERM_SHAPES: dict[str, tuple[str, dict[str, float]]] = {
 }
 
 # Index-bias multipliers by contract: code -> (label, {contract: multiplier}).
-INDEX_BIAS: dict[str, tuple[str, dict[str, float]]] = {
+INDEX_BIAS: Dict[str, Tuple[str, Dict[str, float]]] = {
     "LARGE": ("Large-cap amplification", {"IH": 1.5, "IF": 1.3, "IC": 1.0, "IM": 1.0}),
     "SMALL": ("Small-cap amplification", {"IH": 1.0, "IF": 1.0, "IC": 1.3, "IM": 1.5}),
     "DIV": ("Large-small divergence", {"IH": 1.0, "IF": 1.0, "IC": -1.0, "IM": -1.0}),
 }
 
 # Fixed spot shapes that are not simple parallel moves.
-SPOT_SHAPES: tuple[tuple[str, str, dict[str, float]], ...] = (
+SPOT_SHAPES: Tuple[Tuple[str, str, Dict[str, float]], ...] = (
     (
         "SPOT-SMALL-CAP-DISLOCATION",
         "Small-cap dislocation (SSE50 -2%, CSI300 -5%, CSI500 -10%, "
@@ -188,7 +304,17 @@ class StressInputError(ValueError):
 # ---------------------------------------------------------------------------
 
 
-def as_date(value: date | datetime | str, name: str = "date") -> date:
+def _parse_iso_date(text: str) -> date:
+    """Parse ``YYYY-MM-DD`` (plus two tolerant variants) on Python 3.6."""
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y%m%d", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    raise ValueError("not an ISO date: {!r}".format(text))
+
+
+def as_date(value: Union[date, datetime, str], name: str = "date") -> date:
     """Coerce a date / datetime / ISO string to ``date``."""
     if isinstance(value, datetime):
         return value.date()
@@ -196,7 +322,7 @@ def as_date(value: date | datetime | str, name: str = "date") -> date:
         return value
     if isinstance(value, str):
         try:
-            return date.fromisoformat(value.strip())
+            return _parse_iso_date(value.strip())
         except ValueError as exc:
             raise StressInputError(
                 f"{name}: expected YYYY-MM-DD, got {value!r}"
@@ -226,8 +352,8 @@ def tenor_bucket(dte_days: int) -> str:
 
 
 def resolve_allocation(
-    allocation: Mapping[str, float] | None,
-) -> dict[str, float]:
+    allocation: Optional[Mapping[str, float]],
+) -> Dict[str, float]:
     """Return a full five-bucket allocation that sums to 1.
 
     Rules (matching the specification):
@@ -295,13 +421,13 @@ def resolve_allocation(
 class PortfolioInput:
     """Raw user input for one stress run."""
 
-    valuation_date: date | str
-    expiries: Mapping[str, date | str]
+    valuation_date: Union[date, str]
+    expiries: Mapping[str, Union[date, str]]
     stock_inventory: float
     futures_notional: Mapping[str, float] = field(default_factory=dict)
-    allocation: Mapping[str, float] | None = None
-    tenor_by_index: Mapping[str, str] | None = None
-    stress_threshold_usd: float | None = None
+    allocation: Optional[Mapping[str, float]] = None
+    tenor_by_index: Optional[Mapping[str, str]] = None
+    stress_threshold_usd: Optional[float] = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "PortfolioInput":
@@ -344,13 +470,13 @@ class Portfolio:
     """Fully derived, validated portfolio."""
 
     valuation_date: date
-    expiries: dict[str, date]
+    expiries: Dict[str, date]
     stock_inventory: float
-    stock_by_bucket: dict[str, float]
-    futures_notional: dict[str, float]
-    tenor_by_index: dict[str, str]
-    delta_by_bucket: dict[str, float]
-    legs: tuple[BorrowLeg, ...]
+    stock_by_bucket: Dict[str, float]
+    futures_notional: Dict[str, float]
+    tenor_by_index: Dict[str, str]
+    delta_by_bucket: Dict[str, float]
+    legs: Tuple[BorrowLeg, ...]
     net_delta: float
     net_delta_pct: float
     threshold_usd: float
@@ -363,7 +489,7 @@ class Portfolio:
     def total_futures_notional(self) -> float:
         return sum(self.futures_notional.values())
 
-    def curve(self) -> list[dict[str, Any]]:
+    def curve(self) -> List[Dict[str, Any]]:
         """The four expiry nodes, held or not."""
         rows = []
         for tenor in TENORS:
@@ -390,7 +516,7 @@ def build_portfolio(user: PortfolioInput) -> Portfolio:
             f"stock_inventory must be positive, got {stock_inventory}"
         )
 
-    expiries: dict[str, date] = {}
+    expiries: Dict[str, date] = {}
     raw_expiries = {str(key).upper(): value for key, value in user.expiries.items()}
     for tenor in TENORS:
         if tenor not in raw_expiries:
@@ -459,7 +585,7 @@ def build_portfolio(user: PortfolioInput) -> Portfolio:
     for contract, notional in futures_notional.items():
         delta_by_bucket[CONTRACT_TO_BUCKET[contract]] += notional
 
-    legs: list[BorrowLeg] = []
+    legs: List[BorrowLeg] = []
     for contract in FUTURES_CONTRACTS:
         tenor = tenor_by_index[contract]
         expiry = expiries[tenor]
@@ -514,8 +640,8 @@ class BorrowShock:
     """A borrow shock defined as parallel move x term shape x index bias."""
 
     parallel: float
-    term_shape: str | None = None
-    index_bias: str | None = None
+    term_shape: Optional[str] = None
+    index_bias: Optional[str] = None
 
     def move_for(self, contract: str, tenor: str) -> float:
         move = self.parallel
@@ -526,7 +652,7 @@ class BorrowShock:
         return move
 
     def describe(self) -> str:
-        parts: list[str] = []
+        parts: List[str] = []
         if self.term_shape is not None:
             parts.append(TERM_SHAPES[self.term_shape][0])
         if self.index_bias is not None:
@@ -542,8 +668,8 @@ class Scenario:
     family: str
     label: str
     spot_moves: Mapping[str, float] = field(default_factory=dict)
-    borrow_shock: BorrowShock | None = None
-    tags: tuple[str, ...] = ()
+    borrow_shock: Optional[BorrowShock] = None
+    tags: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -557,16 +683,16 @@ class ScenarioResult:
     loss: float
     loss_pct_of_stock: float
     breach: bool
-    delta_pnl_by_bucket: dict[str, float]
-    borrow_pnl_by_contract: dict[str, float]
-    borrow_pnl_by_bucket: dict[str, float]
-    borrow_pnl_by_tenor: dict[str, float]
-    borrow_move_by_contract: dict[str, float]
+    delta_pnl_by_bucket: Dict[str, float]
+    borrow_pnl_by_contract: Dict[str, float]
+    borrow_pnl_by_bucket: Dict[str, float]
+    borrow_pnl_by_tenor: Dict[str, float]
+    borrow_move_by_contract: Dict[str, float]
 
 
-def build_spot_scenarios() -> list[Scenario]:
+def build_spot_scenarios() -> List[Scenario]:
     """The nine hypothetical spot scenarios from the specification."""
-    scenarios: list[Scenario] = []
+    scenarios: List[Scenario] = []
 
     for direction, sign in (("Rally", 1.0), ("Selloff", -1.0)):
         for size, pct in (("small", 0.05), ("large", 0.10), ("severe", 0.30)):
@@ -599,8 +725,8 @@ def _borrow_scenario(
     direction: str,
     size: str,
     parallel: float,
-    term_shape: str | None,
-    index_bias: str | None,
+    term_shape: Optional[str],
+    index_bias: Optional[str],
 ) -> Scenario:
     scenario_id = f"BOR-A-{direction}-{size.upper()}"
     if term_shape is not None:
@@ -613,7 +739,7 @@ def _borrow_scenario(
     description = shock.describe()
     if description:
         parts.append(description)
-    tags: tuple[str, ...] = ("A",)
+    tags: Tuple[str, ...] = ("A",)
     if term_shape is not None:
         tags += ("B", term_shape.lower())
     if index_bias is not None:
@@ -628,7 +754,7 @@ def _borrow_scenario(
     )
 
 
-def build_borrow_scenarios(mode: str = "full") -> list[Scenario]:
+def build_borrow_scenarios(mode: str = "full") -> List[Scenario]:
     """Build borrow scenarios.
 
     ``core`` = six parallel shocks only (A).
@@ -637,7 +763,7 @@ def build_borrow_scenarios(mode: str = "full") -> list[Scenario]:
     if mode not in {"core", "full"}:
         raise StressInputError(f"borrow_set must be 'core' or 'full', got {mode!r}")
 
-    scenarios: list[Scenario] = []
+    scenarios: List[Scenario] = []
     for direction, size, parallel in BORROW_PARALLEL:
         scenarios.append(_borrow_scenario(direction, size, parallel, None, None))
 
@@ -685,15 +811,15 @@ def combine_scenarios(spot: Scenario, borrow: Scenario) -> Scenario:
 
 def evaluate(portfolio: Portfolio, scenario: Scenario) -> ScenarioResult:
     """Apply one scenario to the portfolio and decompose the P&L."""
-    delta_pnl_by_bucket: dict[str, float] = {}
+    delta_pnl_by_bucket: Dict[str, float] = {}
     for bucket in INDEX_BUCKETS:
         move = float(scenario.spot_moves.get(bucket, 0.0))
         delta_pnl_by_bucket[bucket] = portfolio.delta_by_bucket[bucket] * move
 
-    borrow_pnl_by_contract: dict[str, float] = {}
-    borrow_pnl_by_bucket: dict[str, float] = {bucket: 0.0 for bucket in INDEX_BUCKETS}
-    borrow_pnl_by_tenor: dict[str, float] = {tenor: 0.0 for tenor in TENORS}
-    borrow_move_by_contract: dict[str, float] = {}
+    borrow_pnl_by_contract: Dict[str, float] = {}
+    borrow_pnl_by_bucket: Dict[str, float] = {bucket: 0.0 for bucket in INDEX_BUCKETS}
+    borrow_pnl_by_tenor: Dict[str, float] = {tenor: 0.0 for tenor in TENORS}
+    borrow_move_by_contract: Dict[str, float] = {}
 
     for leg in portfolio.legs:
         if scenario.borrow_shock is None:
@@ -732,8 +858,8 @@ class StressRun:
     """A complete stress run: portfolio, scenarios and sorted results."""
 
     portfolio: Portfolio
-    scenarios: tuple[Scenario, ...]
-    results: tuple[ScenarioResult, ...]
+    scenarios: Tuple[Scenario, ...]
+    results: Tuple[ScenarioResult, ...]
     borrow_set: str
     combined_mode: str
 
@@ -742,10 +868,10 @@ class StressRun:
         return self.results[0]
 
     @property
-    def breaches(self) -> tuple[ScenarioResult, ...]:
+    def breaches(self) -> Tuple[ScenarioResult, ...]:
         return tuple(result for result in self.results if result.breach)
 
-    def family(self, name: str) -> tuple[ScenarioResult, ...]:
+    def family(self, name: str) -> Tuple[ScenarioResult, ...]:
         return tuple(
             result for result in self.results if result.scenario.family == name
         )
@@ -772,7 +898,7 @@ def run_stress(
     spot_scenarios = build_spot_scenarios()
     borrow_scenarios = build_borrow_scenarios(borrow_set)
 
-    scenarios: list[Scenario] = [*spot_scenarios, *borrow_scenarios]
+    scenarios: List[Scenario] = [*spot_scenarios, *borrow_scenarios]
     if combined != "none":
         if combined == "grid":
             borrow_pool = borrow_scenarios
@@ -825,11 +951,11 @@ def fmt_pct(value: float, digits: int = 1) -> str:
 def _table(
     headers: Sequence[str],
     rows: Sequence[Sequence[object]],
-    aligns: Sequence[str] | None = None,
-) -> list[str]:
+    aligns: Optional[Sequence[str]] = None,
+) -> List[str]:
     body = [[("" if cell is None else str(cell)) for cell in row] for row in rows]
     aligns = list(aligns) if aligns else ["l"] * len(headers)
-    widths: list[int] = []
+    widths: List[int] = []
     for index, header in enumerate(headers):
         width = len(str(header))
         for row in body:
@@ -848,8 +974,8 @@ def _table(
     return lines
 
 
-def _result_row(result: ScenarioResult) -> dict[str, Any]:
-    row: dict[str, Any] = {
+def _result_row(result: ScenarioResult) -> Dict[str, Any]:
+    row: Dict[str, Any] = {
         "scenario_id": result.scenario.scenario_id,
         "family": result.scenario.family,
         "label": result.scenario.label,
@@ -872,8 +998,8 @@ def _result_row(result: ScenarioResult) -> dict[str, Any]:
     return row
 
 
-def portfolio_rows(portfolio: Portfolio) -> list[list[object]]:
-    rows: list[list[object]] = []
+def portfolio_rows(portfolio: Portfolio) -> List[List[object]]:
+    rows: List[List[object]] = []
     for bucket in INDEX_BUCKETS:
         stock = portfolio.stock_by_bucket[bucket]
         futures = sum(
@@ -1062,10 +1188,10 @@ def write_csv(run: StressRun, path: Path) -> None:
             )
 
 
-def _summary_payload(run: StressRun) -> dict[str, Any]:
+def _summary_payload(run: StressRun) -> Dict[str, Any]:
     portfolio = run.portfolio
 
-    def result_payload(result: ScenarioResult) -> dict[str, Any]:
+    def result_payload(result: ScenarioResult) -> Dict[str, Any]:
         return {
             "scenario_id": result.scenario.scenario_id,
             "family": result.scenario.family,
@@ -1136,7 +1262,7 @@ def write_json(run: StressRun, path: Path) -> None:
 
 def write_markdown(run: StressRun, path: Path) -> None:
     portfolio = run.portfolio
-    lines: list[str] = []
+    lines: List[str] = []
     lines.append("# Multi-factor stress report")
     lines.append("")
     lines.append(
@@ -1185,7 +1311,7 @@ def write_markdown(run: StressRun, path: Path) -> None:
             f"{leg.borrow:,.2f} |"
         )
 
-    def scenario_table(results: Sequence[ScenarioResult]) -> list[str]:
+    def scenario_table(results: Sequence[ScenarioResult]) -> List[str]:
         table = [
             "| scenario | delta P&L | borrow P&L | total P&L | loss | breach |",
             "|---|---:|---:|---:|---:|---|",
@@ -1252,8 +1378,8 @@ def write_reports(run: StressRun, directory: Path) -> None:
 class HistoryReplayRequest:
     """Inputs a history replay will need once it is implemented."""
 
-    start_date: date | str
-    end_date: date | str
+    start_date: Union[date, str]
+    end_date: Union[date, str]
     spot_returns: Mapping[str, float]
     borrow_changes: Mapping[str, float]
     note: str = ""
@@ -1280,8 +1406,8 @@ def run_history_replay(portfolio: Portfolio, request: HistoryReplayRequest) -> N
 # ---------------------------------------------------------------------------
 
 
-def _parse_pairs(text: str) -> dict[str, str]:
-    pairs: dict[str, str] = {}
+def _parse_pairs(text: str) -> Dict[str, str]:
+    pairs: Dict[str, str] = {}
     for chunk in text.replace(";", ",").split(","):
         chunk = chunk.strip()
         if not chunk:
@@ -1298,7 +1424,7 @@ def _parse_pairs(text: str) -> dict[str, str]:
 
 def _build_input(args: argparse.Namespace) -> PortfolioInput:
     """Start from the in-file ``CONFIG`` and apply command-line overrides."""
-    data: dict[str, Any] = copy.deepcopy(CONFIG)
+    data: Dict[str, Any] = copy.deepcopy(CONFIG)
 
     if args.valuation_date:
         data["valuation_date"] = args.valuation_date
@@ -1375,7 +1501,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
