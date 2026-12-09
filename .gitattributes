@@ -1,4 +1,4 @@
-﻿# Repo stores LF; Python / Markdown / CSV need no CRLF on any platform.
+# Repo stores LF; Python / Markdown / CSV need no CRLF on any platform.
 * text=auto eol=lf
 
 *.png binary
