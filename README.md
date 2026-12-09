@@ -6,7 +6,8 @@
 
 - `portfolio_stress.py` —— 全部逻辑（参数块、组合建模、情景库、P&L 归因、报告输出、CLI）
 - `tests/test_portfolio_stress.py` —— 28 个验收测试（区间边界、公式、分解恒等式、情景总数、报告写入、内嵌配置可跑）
-- `outputs/<run>/` —— 每次运行产出的 `scenario_results.csv` / `summary.json` / `report.md`
+- `outputs/<run>/` —— 每次运行产出的 `scenario_results.csv` / `summary.json` / `report.md`（不进 git）
+- `samples/stress_report_20261209_105910.md` —— 内置 CONFIG 的样例 `report.md`，不跑代码也能看输出长什么样
 
 ## 快速开始
 
@@ -156,6 +157,9 @@ borrow_pnl  = 49.3151 × 0.05 × 10,000 = +24,658 USD
 - `scenario_results.csv`：全部情景 × 全部字段（每个桶的 spot、每个品种的 borrow move、delta/borrow/total P&L、loss、是否突破）
 - `summary.json`：组合快照、各 family 最差情景、阈值设置、突破前 20 名
 - `report.md`：便于贴进日报的 Markdown 表格版
+
+`samples/stress_report_20261209_105910.md` 是内置 CONFIG 跑出来的样例 `report.md`（8 KB / 105 行），
+不需要装 Python 就能看到报告长什么样；`scenario_results.csv` 有 500 KB，没有进库。
 
 ## 内置 CONFIG 的结果（stock 100m / futures -100m / 阈值 5m）
 
