@@ -227,8 +227,10 @@ Tenor bucket（到期日 − 测算日，天）：`<15` 2W · `15–44` 1M · `4
 - **History replay 是明确的占位。** `run_history_replay()` 抛 `NotImplementedError`：历史窗口、
   现货序列、借券曲线到四个合约的映射都还没定，定了以后接同一个 `Scenario` / `ScenarioResult`
   管线即可，报告代码不用改。
-- **单文件、只用标准库、支持 Python 3.6。** 不引入 pandas/numpy；3.7+ 用标准库 `dataclasses`，
-  3.6 用文件内置的最小 shim（`PORTFOLIO_STRESS_COMPAT_DATACLASS=1` 可在新 Python 上强制走 shim 做验证）。
+- **单文件、只用标准库、支持 Python 3.6，不依赖 `dataclasses`。** 3.6 没有 `dataclasses` 包，
+  所以值对象（input / leg / scenario / result）全部继承文件里一个约 60 行的 `Record` 基类：
+  字段声明式、可冻结、支持位置或关键字传参，`==` / `repr` / `hash` 与 `@dataclass(frozen=True)` 行为一致。
+  除了标准库（argparse、copy、csv、json、datetime、pathlib、typing）不 import 任何东西。
 - **所有文件 UTF-8 无 BOM。** BOM 就是开头三个字节 `EF BB BF`；如果 `.py` 文件开头带上它，
   Python 3.6 会报 `SyntaxError: invalid character`（编辑器里通常显示成奇怪的字符）。
   PowerShell 5.1 的 `Set-Content -Encoding UTF8` 会自动加 BOM，改用

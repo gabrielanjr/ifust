@@ -51,130 +51,85 @@ import argparse
 import copy
 import csv
 import json
-import os
 import sys
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-try:  # Python 3.7+ ships dataclasses; 3.6 needs the small shim below.
-    if os.environ.get("PORTFOLIO_STRESS_COMPAT_DATACLASS") == "1":
-        raise ImportError("compat dataclass requested")
-    from dataclasses import dataclass, field
-except ImportError:  # pragma: no cover - exercised on Python 3.6
+_MISSING = object()
 
-    _MISSING = object()
 
-    class _Field(object):
-        def __init__(self, default=_MISSING, default_factory=_MISSING):
-            self.default = default
-            self.default_factory = default_factory
+class Record(object):
+    """Immutable value object: the only feature this module needs from ``dataclasses``.
 
-    def field(default=_MISSING, default_factory=_MISSING):
-        return _Field(default=default, default_factory=default_factory)
+    Subclasses declare ``_fields`` as ``((name, default), ...)``.  A callable
+    default is used as a factory, so ``dict`` gives a fresh ``{}`` per instance.
+    Instances take positional or keyword arguments, reject unknown and duplicate
+    ones, are comparable, printable and hashable exactly like
+    ``@dataclass(frozen=True)`` -- with no import of the ``dataclasses``
+    package, which Python 3.6 does not ship.
+    """
 
-    def dataclass(_cls=None, frozen=False):
-        """Minimal stand-in for ``dataclasses.dataclass`` (Python 3.6)."""
+    _fields: Tuple[Tuple[str, Any], ...] = ()
 
-        def wrap(cls):
-            names = list(getattr(cls, "__annotations__", {}))
-            defaults = {}
-            factories = {}
-            for name in names:
-                raw = cls.__dict__.get(name, _MISSING)
-                if isinstance(raw, _Field):
-                    if raw.default_factory is not _MISSING:
-                        factories[name] = raw.default_factory
-                    elif raw.default is not _MISSING:
-                        defaults[name] = raw.default
-                    else:
-                        raise TypeError(
-                            "field {!r} has no default".format(name)
-                        )
-                elif raw is not _MISSING:
-                    defaults[name] = raw
-                try:
-                    delattr(cls, name)
-                except AttributeError:
-                    pass
-
-            def __init__(self, *args, **kwargs):
-                if len(args) > len(names):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        names = [name for name, _default in self._fields]
+        if len(args) > len(names):
+            raise TypeError(
+                "%s() takes at most %d positional argument(s), %d given"
+                % (type(self).__name__, len(names), len(args))
+            )
+        values = dict(zip(names, args))
+        for name in names:
+            if name in kwargs:
+                if name in values:
                     raise TypeError(
-                        "{}() takes at most {} positional arguments ({} given)".format(
-                            cls.__name__, len(names), len(args)
-                        )
+                        "%s() got multiple values for argument %r"
+                        % (type(self).__name__, name)
                     )
-                values = dict(zip(names, args))
-                for key, value in kwargs.items():
-                    if key not in names:
-                        raise TypeError(
-                            "{}() got an unexpected keyword argument {!r}".format(
-                                cls.__name__, key
-                            )
-                        )
-                    if key in values:
-                        raise TypeError(
-                            "{}() got multiple values for argument {!r}".format(
-                                cls.__name__, key
-                            )
-                        )
-                    values[key] = value
-                for name in names:
-                    if name not in values:
-                        if name in factories:
-                            values[name] = factories[name]()
-                        elif name in defaults:
-                            values[name] = defaults[name]
-                        else:
-                            raise TypeError(
-                                "{}() missing required argument {!r}".format(
-                                    cls.__name__, name
-                                )
-                            )
-                    object.__setattr__(self, name, values[name])
+                values[name] = kwargs.pop(name)
+        if kwargs:
+            raise TypeError(
+                "%s() got unexpected keyword argument(s): %s"
+                % (type(self).__name__, ", ".join(sorted(kwargs)))
+            )
+        for name, default in self._fields:
+            if name not in values:
+                if default is _MISSING:
+                    raise TypeError(
+                        "%s() missing required argument: %r"
+                        % (type(self).__name__, name)
+                    )
+                values[name] = default() if callable(default) else default
+        for name in names:
+            object.__setattr__(self, name, values[name])
 
-            def __repr__(self):
-                body = ", ".join(
-                    "{}={!r}".format(name, getattr(self, name)) for name in names
-                )
-                return "{}({})".format(cls.__name__, body)
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("%r object is immutable" % type(self).__name__)
 
-            def __eq__(self, other):
-                if other.__class__ is not cls:
-                    return NotImplemented
-                return all(
-                    getattr(self, name) == getattr(other, name) for name in names
-                )
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("%r object is immutable" % type(self).__name__)
 
-            def __ne__(self, other):
-                result = __eq__(self, other)
-                return result if result is NotImplemented else not result
+    def _record_values(self) -> Tuple[Any, ...]:
+        return tuple(getattr(self, name) for name, _default in self._fields)
 
-            def __hash__(self):
-                return hash(
-                    (cls.__name__,)
-                    + tuple(getattr(self, name) for name in names)
-                )
+    def __repr__(self) -> str:
+        body = ", ".join(
+            "%s=%r" % (name, getattr(self, name)) for name, _default in self._fields
+        )
+        return "%s(%s)" % (type(self).__name__, body)
 
-            def _frozen_setattr(self, name, value):
-                raise AttributeError(
-                    "{!r} object is frozen".format(type(self).__name__)
-                )
+    def __eq__(self, other: Any) -> Any:
+        if other.__class__ is not self.__class__:
+            return NotImplemented
+        return self._record_values() == other._record_values()
 
-            cls.__init__ = __init__
-            cls.__repr__ = __repr__
-            cls.__eq__ = __eq__
-            cls.__ne__ = __ne__
-            if frozen:
-                cls.__hash__ = __hash__
-                cls.__setattr__ = _frozen_setattr
-                cls.__delattr__ = _frozen_setattr
-            return cls
+    def __ne__(self, other: Any) -> Any:
+        result = self.__eq__(other)
+        return result if result is NotImplemented else not result
 
-        if _cls is None:
-            return wrap
-        return wrap(_cls)
+    def __hash__(self) -> int:
+        return hash((type(self).__name__,) + self._record_values())
 
 # ===========================================================================
 #  EDIT HERE  /  all inputs live here, no external json needed
@@ -417,17 +372,23 @@ def resolve_allocation(
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class PortfolioInput:
-    """Raw user input for one stress run."""
+class PortfolioInput(Record):
+    """Raw user input for one stress run.
 
-    valuation_date: Union[date, str]
-    expiries: Mapping[str, Union[date, str]]
-    stock_inventory: float
-    futures_notional: Mapping[str, float] = field(default_factory=dict)
-    allocation: Optional[Mapping[str, float]] = None
-    tenor_by_index: Optional[Mapping[str, str]] = None
-    stress_threshold_usd: Optional[float] = None
+    ``valuation_date`` / ``expiries`` accept ``date`` or ``"YYYY-MM-DD"``;
+    ``futures_notional`` defaults to ``{}``; ``stress_threshold_usd`` defaults
+    to 5% of ``stock_inventory`` inside :func:`build_portfolio`.
+    """
+
+    _fields = (
+        ("valuation_date", _MISSING),
+        ("expiries", _MISSING),
+        ("stock_inventory", _MISSING),
+        ("futures_notional", dict),
+        ("allocation", None),
+        ("tenor_by_index", None),
+        ("stress_threshold_usd", None),
+    )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "PortfolioInput":
@@ -451,35 +412,37 @@ class PortfolioInput:
         )
 
 
-@dataclass(frozen=True)
-class BorrowLeg:
+class BorrowLeg(Record):
     """One futures position plus its scaled borrow exposure."""
 
-    contract: str
-    bucket: str
-    tenor: str
-    expiry: date
-    dte_days: int
-    tenor_bucket: str
-    notional: float
-    borrow: float
+    _fields = (
+        ("contract", _MISSING),
+        ("bucket", _MISSING),
+        ("tenor", _MISSING),
+        ("expiry", _MISSING),
+        ("dte_days", _MISSING),
+        ("tenor_bucket", _MISSING),
+        ("notional", _MISSING),
+        ("borrow", _MISSING),
+    )
 
 
-@dataclass(frozen=True)
-class Portfolio:
+class Portfolio(Record):
     """Fully derived, validated portfolio."""
 
-    valuation_date: date
-    expiries: Dict[str, date]
-    stock_inventory: float
-    stock_by_bucket: Dict[str, float]
-    futures_notional: Dict[str, float]
-    tenor_by_index: Dict[str, str]
-    delta_by_bucket: Dict[str, float]
-    legs: Tuple[BorrowLeg, ...]
-    net_delta: float
-    net_delta_pct: float
-    threshold_usd: float
+    _fields = (
+        ("valuation_date", _MISSING),
+        ("expiries", _MISSING),
+        ("stock_inventory", _MISSING),
+        ("stock_by_bucket", _MISSING),
+        ("futures_notional", _MISSING),
+        ("tenor_by_index", _MISSING),
+        ("delta_by_bucket", _MISSING),
+        ("legs", _MISSING),
+        ("net_delta", _MISSING),
+        ("net_delta_pct", _MISSING),
+        ("threshold_usd", _MISSING),
+    )
 
     @property
     def total_borrow(self) -> float:
@@ -635,13 +598,14 @@ def build_portfolio(user: PortfolioInput) -> Portfolio:
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class BorrowShock:
+class BorrowShock(Record):
     """A borrow shock defined as parallel move x term shape x index bias."""
 
-    parallel: float
-    term_shape: Optional[str] = None
-    index_bias: Optional[str] = None
+    _fields = (
+        ("parallel", _MISSING),
+        ("term_shape", None),
+        ("index_bias", None),
+    )
 
     def move_for(self, contract: str, tenor: str) -> float:
         move = self.parallel
@@ -660,34 +624,36 @@ class BorrowShock:
         return " | ".join(parts)
 
 
-@dataclass(frozen=True)
-class Scenario:
+class Scenario(Record):
     """One stress scenario: a spot move vector and/or a borrow shock."""
 
-    scenario_id: str
-    family: str
-    label: str
-    spot_moves: Mapping[str, float] = field(default_factory=dict)
-    borrow_shock: Optional[BorrowShock] = None
-    tags: Tuple[str, ...] = ()
+    _fields = (
+        ("scenario_id", _MISSING),
+        ("family", _MISSING),
+        ("label", _MISSING),
+        ("spot_moves", dict),
+        ("borrow_shock", None),
+        ("tags", ()),
+    )
 
 
-@dataclass(frozen=True)
-class ScenarioResult:
+class ScenarioResult(Record):
     """P&L decomposition of one scenario."""
 
-    scenario: Scenario
-    delta_pnl: float
-    borrow_pnl: float
-    total_pnl: float
-    loss: float
-    loss_pct_of_stock: float
-    breach: bool
-    delta_pnl_by_bucket: Dict[str, float]
-    borrow_pnl_by_contract: Dict[str, float]
-    borrow_pnl_by_bucket: Dict[str, float]
-    borrow_pnl_by_tenor: Dict[str, float]
-    borrow_move_by_contract: Dict[str, float]
+    _fields = (
+        ("scenario", _MISSING),
+        ("delta_pnl", _MISSING),
+        ("borrow_pnl", _MISSING),
+        ("total_pnl", _MISSING),
+        ("loss", _MISSING),
+        ("loss_pct_of_stock", _MISSING),
+        ("breach", _MISSING),
+        ("delta_pnl_by_bucket", _MISSING),
+        ("borrow_pnl_by_contract", _MISSING),
+        ("borrow_pnl_by_bucket", _MISSING),
+        ("borrow_pnl_by_tenor", _MISSING),
+        ("borrow_move_by_contract", _MISSING),
+    )
 
 
 def build_spot_scenarios() -> List[Scenario]:
@@ -853,15 +819,16 @@ def evaluate(portfolio: Portfolio, scenario: Scenario) -> ScenarioResult:
     )
 
 
-@dataclass(frozen=True)
-class StressRun:
+class StressRun(Record):
     """A complete stress run: portfolio, scenarios and sorted results."""
 
-    portfolio: Portfolio
-    scenarios: Tuple[Scenario, ...]
-    results: Tuple[ScenarioResult, ...]
-    borrow_set: str
-    combined_mode: str
+    _fields = (
+        ("portfolio", _MISSING),
+        ("scenarios", _MISSING),
+        ("results", _MISSING),
+        ("borrow_set", _MISSING),
+        ("combined_mode", _MISSING),
+    )
 
     @property
     def worst(self) -> ScenarioResult:
@@ -1374,15 +1341,16 @@ def write_reports(run: StressRun, directory: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class HistoryReplayRequest:
+class HistoryReplayRequest(Record):
     """Inputs a history replay will need once it is implemented."""
 
-    start_date: Union[date, str]
-    end_date: Union[date, str]
-    spot_returns: Mapping[str, float]
-    borrow_changes: Mapping[str, float]
-    note: str = ""
+    _fields = (
+        ("start_date", _MISSING),
+        ("end_date", _MISSING),
+        ("spot_returns", _MISSING),
+        ("borrow_changes", _MISSING),
+        ("note", ""),
+    )
 
 
 def run_history_replay(portfolio: Portfolio, request: HistoryReplayRequest) -> None:

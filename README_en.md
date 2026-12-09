@@ -146,9 +146,10 @@ A pre-generated sample lives in `samples/stress_report_20261209_105910.md`.
 - **History replay is deliberately unimplemented** (`run_history_replay` raises `NotImplementedError`):
   window, spot series and borrow-curve mapping are still open. It plugs into the same
   `Scenario`/`ScenarioResult` pipeline once defined.
-- **Standard library only, Python 3.6+.** No pandas/numpy, no third-party dataclasses; on 3.7+ the
-  stdlib `dataclasses` is used, on 3.6 a small inline shim takes over
-  (`PORTFOLIO_STRESS_COMPAT_DATACLASS=1` forces the shim on newer Pythons for verification).
+- **Standard library only, Python 3.6+, and no `dataclasses` dependency.** Value objects (input,
+  leg, scenario, result) inherit a ~60-line `Record` base class defined in the module: declarative
+  fields, frozen, positional-or-keyword init, with `==` / `repr` / `hash` behaving like
+  `@dataclass(frozen=True)`. Imports are argparse, copy, csv, json, sys, datetime, pathlib, typing.
 - **Files are UTF-8 without BOM.** A BOM is the three bytes `EF BB BF`; if they appear at the top of
   a `.py` file Python 3.6 fails with `SyntaxError: invalid character` (it shows up as odd characters
   in the editor). PowerShell 5.1 `Set-Content -Encoding UTF8` adds one — rewrite with
