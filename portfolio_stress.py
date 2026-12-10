@@ -155,6 +155,16 @@ CONFIG: Dict[str, Any] = {
         "IC": -20_000_000,
         "IM": -10_000_000,
     },
+#  Optional, precise form: notional per contract AND tenor (USD, negative =
+#  short).  Use this INSTEAD of "futures_notional" when one contract sits on
+#  several expiries: borrow is then computed per leg and the delta of that
+#  bucket is the sum of its legs.  A JSON parameter file (--config) is the
+#  easiest way to supply it, see params.json.
+    # "futures_notional_by_tenor": {
+    #     "IF": {"M1": -5_000_000, "M2": -15_000_000,
+    #            "Q1": -15_000_000, "Q2": -15_000_000},
+    #     "IH": {"M1": -20_000_000},
+    # },
 #  stock allocation.  Small Caps may be omitted and then
     # takes 1 - sum(four weights).  Omit "allocation" entirely for equal 20%
     # weights across all five buckets.
@@ -368,6 +378,82 @@ def resolve_allocation(
 
 
 # ---------------------------------------------------------------------------
+# Parameter file (JSON)
+# ---------------------------------------------------------------------------
+
+# Sections merged key by key instead of being replaced wholesale, so a
+# parameter file only has to name the entries it changes.
+_SECTION_KEYS: Tuple[str, ...] = (
+    "expiries",
+    "futures_notional",
+    "futures_notional_by_tenor",
+    "allocation",
+    "tenor_by_index",
+)
+
+
+def load_config(path: Union[str, Path]) -> Dict[str, Any]:
+    """Read a JSON parameter file, rejecting unknown top-level keys."""
+    try:
+        text = Path(path).read_text(encoding="utf-8-sig")
+    except IOError as exc:
+        raise StressInputError(f"cannot read parameter file {path}: {exc}")
+
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise StressInputError(f"{path} is not valid JSON: {exc}")
+
+    if not isinstance(data, dict):
+        raise StressInputError(
+            f"{path} must hold a JSON object, got {type(data).__name__}"
+        )
+
+    known = set(CONFIG) | set(_SECTION_KEYS) | {"stress_threshold_pct"}
+    unknown = sorted(set(data) - known)
+    if unknown:
+        raise StressInputError(
+            f"unknown key(s) in {path}: {unknown}; "
+            f"expected a subset of {sorted(known)}"
+        )
+    return data
+
+
+def _merge_section(base: Any, override: Any) -> Any:
+    if isinstance(base, dict) and isinstance(override, dict):
+        merged = copy.deepcopy(base)
+        merged.update(copy.deepcopy(override))
+        return merged
+    return copy.deepcopy(override)
+
+
+def merge_config(
+    base: Mapping[str, Any], override: Mapping[str, Any]
+) -> Dict[str, Any]:
+    """Deep-merge a parameter file over the in-file ``CONFIG`` defaults.
+
+    ``futures_notional`` and ``futures_notional_by_tenor`` are alternatives: a
+    file that supplies one drops the default of the other so the two forms
+    never collide by accident.  A file that supplies both is cross-checked by
+    :func:`build_portfolio`.
+    """
+    merged = copy.deepcopy(dict(base))
+    provided = set(override)
+
+    for key, value in override.items():
+        if key == "futures_notional_by_tenor" and "futures_notional" not in provided:
+            merged.pop("futures_notional", None)
+        elif key == "futures_notional" and "futures_notional_by_tenor" not in provided:
+            merged.pop("futures_notional_by_tenor", None)
+
+        if key in _SECTION_KEYS:
+            merged[key] = _merge_section(merged.get(key, {}), value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+# ---------------------------------------------------------------------------
 # Portfolio
 # ---------------------------------------------------------------------------
 
@@ -376,8 +462,15 @@ class PortfolioInput(Record):
     """Raw user input for one stress run.
 
     ``valuation_date`` / ``expiries`` accept ``date`` or ``"YYYY-MM-DD"``;
-    ``futures_notional`` defaults to ``{}``; ``stress_threshold_usd`` defaults
-    to 5% of ``stock_inventory`` inside :func:`build_portfolio`.
+    ``futures_notional`` / ``futures_notional_by_tenor`` default to ``{}``;
+    ``stress_threshold_usd`` defaults to 5% of ``stock_inventory`` inside
+    :func:`build_portfolio`.
+
+    Use either ``futures_notional`` (one total per contract, placed on the
+    tenor from ``tenor_by_index``) or ``futures_notional_by_tenor`` (one
+    notional per contract *and* tenor, e.g.
+    ``{"IF": {"M1": -5e6, "M2": -15e6, "Q1": -15e6, "Q2": -15e6}}``).  When
+    both are given the totals must equal the tenor sums.
     """
 
     _fields = (
@@ -388,6 +481,7 @@ class PortfolioInput(Record):
         ("allocation", None),
         ("tenor_by_index", None),
         ("stress_threshold_usd", None),
+        ("futures_notional_by_tenor", dict),
     )
 
     @classmethod
@@ -409,6 +503,7 @@ class PortfolioInput(Record):
             allocation=data.get("allocation"),
             tenor_by_index=data.get("tenor_by_index"),
             stress_threshold_usd=threshold,
+            futures_notional_by_tenor=data.get("futures_notional_by_tenor") or {},
         )
 
 
@@ -442,6 +537,7 @@ class Portfolio(Record):
         ("net_delta", _MISSING),
         ("net_delta_pct", _MISSING),
         ("threshold_usd", _MISSING),
+        ("futures_by_tenor", dict),
     )
 
     @property
@@ -464,10 +560,74 @@ class Portfolio(Record):
                     "expiry": expiry,
                     "dte_days": dte,
                     "tenor_bucket": tenor_bucket(dte),
-                    "held": tenor in self.tenor_by_index.values(),
+                    "held": any(
+                        leg.notional for leg in self.legs if leg.tenor == tenor
+                    ),
                 }
             )
         return rows
+
+
+def _normalise_notional_matrix(
+    raw: Mapping[str, Any], name: str = "futures_notional_by_tenor"
+) -> Dict[str, Dict[str, float]]:
+    """Validate ``{contract: {tenor: notional}}`` into upper-case keys/floats."""
+    if not isinstance(raw, dict):
+        raise StressInputError(
+            f"{name} must map contract -> {{tenor: notional}}, "
+            f"got {type(raw).__name__}"
+        )
+
+    matrix: Dict[str, Dict[str, float]] = {}
+    for key, row in raw.items():
+        contract = str(key).upper()
+        if contract not in FUTURES_CONTRACTS:
+            raise StressInputError(
+                f"unknown futures contract {contract!r} in {name}; "
+                f"expected {list(FUTURES_CONTRACTS)}"
+            )
+        if not isinstance(row, dict):
+            raise StressInputError(
+                f"{name}[{contract}] must map tenor -> notional, "
+                f"got {type(row).__name__}"
+            )
+        legs: Dict[str, float] = {}
+        for tenor_key, value in row.items():
+            tenor = str(tenor_key).upper()
+            if tenor not in TENORS:
+                raise StressInputError(
+                    f"{name}[{contract}] has unknown tenor {tenor!r}; "
+                    f"expected {list(TENORS)}"
+                )
+            try:
+                legs[tenor] = float(value)
+            except (TypeError, ValueError):
+                raise StressInputError(
+                    f"{name}[{contract}][{tenor}] is not a number: {value!r}"
+                )
+        matrix[contract] = legs
+    return matrix
+
+
+def _make_leg(
+    contract: str,
+    tenor: str,
+    notional: float,
+    expiries: Dict[str, date],
+    valuation_date: date,
+) -> BorrowLeg:
+    expiry = expiries[tenor]
+    dte = (expiry - valuation_date).days
+    return BorrowLeg(
+        contract=contract,
+        bucket=CONTRACT_TO_BUCKET[contract],
+        tenor=tenor,
+        expiry=expiry,
+        dte_days=dte,
+        tenor_bucket=tenor_bucket(dte),
+        notional=notional,
+        borrow=-notional / BORROW_PNL_SCALE * dte / 365.0,
+    )
 
 
 def build_portfolio(user: PortfolioInput) -> Portfolio:
@@ -511,33 +671,90 @@ def build_portfolio(user: PortfolioInput) -> Portfolio:
             f"unknown futures contract(s): {sorted(unknown)}; "
             f"expected {list(FUTURES_CONTRACTS)}"
         )
-    futures_notional = {
-        contract: raw_notional.get(contract, 0.0) for contract in FUTURES_CONTRACTS
-    }
 
-    raw_tenor = {
-        str(key).upper(): str(value).upper()
-        for key, value in (user.tenor_by_index or {}).items()
-    }
-    unknown = set(raw_tenor) - set(FUTURES_CONTRACTS)
-    if unknown:
-        raise StressInputError(
-            f"unknown contract(s) in tenor_by_index: {sorted(unknown)}"
-        )
     # Default curve mapping: IH->M1, IF->M2, IC->Q1, IM->Q2, i.e. the four
     # contracts sit on the four supplied expiries in order.  Override with
     # ``tenor_by_index`` when the book rolls contracts at different tenors.
     default_tenor = dict(zip(FUTURES_CONTRACTS, TENORS))
-    tenor_by_index = {
-        contract: raw_tenor.get(contract, default_tenor[contract])
-        for contract in FUTURES_CONTRACTS
-    }
-    for contract, tenor in tenor_by_index.items():
-        if tenor not in TENORS:
+
+    matrix = _normalise_notional_matrix(user.futures_notional_by_tenor or {})
+    if matrix and user.tenor_by_index:
+        raise StressInputError(
+            "tenor_by_index is only used with futures_notional; with "
+            "futures_notional_by_tenor each position carries its own tenor"
+        )
+    for contract, row in matrix.items():
+        total = sum(row.values())
+        if contract in raw_notional and abs(raw_notional[contract] - total) > 0.01:
             raise StressInputError(
-                f"tenor_by_index[{contract}] must be one of {list(TENORS)}, "
-                f"got {tenor!r}"
+                f"futures_notional[{contract}] = {raw_notional[contract]:,.2f} but "
+                f"its tenors sum to {total:,.2f}; give one form of the book or "
+                "make them agree"
             )
+
+    if matrix:
+        futures_notional = {
+            contract: sum(matrix.get(contract, {}).values())
+            for contract in FUTURES_CONTRACTS
+        }
+        futures_by_tenor = {
+            contract: {
+                tenor: matrix.get(contract, {}).get(tenor, 0.0) for tenor in TENORS
+            }
+            for contract in FUTURES_CONTRACTS
+        }
+        tenor_by_index = {}
+        for contract in FUTURES_CONTRACTS:
+            live = [tenor for tenor in TENORS if futures_by_tenor[contract][tenor]]
+            tenor_by_index[contract] = live[0] if live else default_tenor[contract]
+
+        # One leg per non-flat position: a contract spread over two tenors
+        # keeps both legs, so the bucket delta is their sum while each leg
+        # carries its own dte and borrow.
+        legs = []
+        for contract in FUTURES_CONTRACTS:
+            for tenor in TENORS:
+                notional = futures_by_tenor[contract][tenor]
+                if notional:
+                    legs.append(
+                        _make_leg(contract, tenor, notional, expiries, valuation_date)
+                    )
+    else:
+        futures_by_tenor = {}
+        futures_notional = {
+            contract: raw_notional.get(contract, 0.0) for contract in FUTURES_CONTRACTS
+        }
+
+        raw_tenor = {
+            str(key).upper(): str(value).upper()
+            for key, value in (user.tenor_by_index or {}).items()
+        }
+        unknown = set(raw_tenor) - set(FUTURES_CONTRACTS)
+        if unknown:
+            raise StressInputError(
+                f"unknown contract(s) in tenor_by_index: {sorted(unknown)}"
+            )
+        tenor_by_index = {
+            contract: raw_tenor.get(contract, default_tenor[contract])
+            for contract in FUTURES_CONTRACTS
+        }
+        for contract, tenor in tenor_by_index.items():
+            if tenor not in TENORS:
+                raise StressInputError(
+                    f"tenor_by_index[{contract}] must be one of {list(TENORS)}, "
+                    f"got {tenor!r}"
+                )
+
+        legs = [
+            _make_leg(
+                contract,
+                tenor_by_index[contract],
+                futures_notional[contract],
+                expiries,
+                valuation_date,
+            )
+            for contract in FUTURES_CONTRACTS
+        ]
 
     weights = resolve_allocation(user.allocation)
     stock_by_bucket = {
@@ -545,28 +762,8 @@ def build_portfolio(user: PortfolioInput) -> Portfolio:
     }
 
     delta_by_bucket = dict(stock_by_bucket)
-    for contract, notional in futures_notional.items():
-        delta_by_bucket[CONTRACT_TO_BUCKET[contract]] += notional
-
-    legs: List[BorrowLeg] = []
-    for contract in FUTURES_CONTRACTS:
-        tenor = tenor_by_index[contract]
-        expiry = expiries[tenor]
-        dte = (expiry - valuation_date).days
-        notional = futures_notional[contract]
-        borrow = -notional / BORROW_PNL_SCALE * dte / 365.0
-        legs.append(
-            BorrowLeg(
-                contract=contract,
-                bucket=CONTRACT_TO_BUCKET[contract],
-                tenor=tenor,
-                expiry=expiry,
-                dte_days=dte,
-                tenor_bucket=tenor_bucket(dte),
-                notional=notional,
-                borrow=borrow,
-            )
-        )
+    for leg in legs:
+        delta_by_bucket[leg.bucket] += leg.notional
 
     if user.stress_threshold_usd is None:
         threshold = DEFAULT_THRESHOLD_PCT * stock_inventory
@@ -590,6 +787,7 @@ def build_portfolio(user: PortfolioInput) -> Portfolio:
         net_delta=net_delta,
         net_delta_pct=net_delta / stock_inventory,
         threshold_usd=threshold,
+        futures_by_tenor=futures_by_tenor,
     )
 
 
@@ -996,6 +1194,19 @@ def portfolio_rows(portfolio: Portfolio) -> List[List[object]]:
     return rows
 
 
+def portfolio_tenor_rows(portfolio: Portfolio) -> List[List[object]]:
+    """Futures notional per contract and tenor; empty when the book is given
+    as one total per contract."""
+    rows: List[List[object]] = []
+    for contract in FUTURES_CONTRACTS:
+        row = portfolio.futures_by_tenor.get(contract, {})
+        cells = [contract]
+        cells.extend(fmt_signed_money(row.get(tenor, 0.0)) for tenor in TENORS)
+        cells.append(fmt_signed_money(portfolio.futures_notional[contract]))
+        rows.append(cells)
+    return rows
+
+
 def print_console(run: StressRun, top: int = 12) -> None:
     portfolio = run.portfolio
     print("\n" + "=" * 100)
@@ -1028,6 +1239,18 @@ def print_console(run: StressRun, top: int = 12) -> None:
         f"({fmt_pct(portfolio.net_delta_pct)} of stock inventory)"
     )
     print(f"Total scaled borrow: {portfolio.total_borrow:,.2f}")
+
+    if portfolio.futures_by_tenor:
+        print("\n-- Futures notional by contract and tenor ------------------------------------------")
+        print(
+            "\n".join(
+                _table(
+                    ["contract"] + list(TENORS) + ["total"],
+                    portfolio_tenor_rows(portfolio),
+                    ["l"] + ["r"] * (len(TENORS) + 1),
+                )
+            )
+        )
 
     print("\n-- Expiry curve --------------------------------------------------------------------")
     print(
@@ -1177,6 +1400,31 @@ def _summary_payload(run: StressRun) -> Dict[str, Any]:
         if rows:
             worst_by_family[family] = result_payload(rows[0])
 
+    portfolio_payload: Dict[str, Any] = {
+        "stock_inventory": portfolio.stock_inventory,
+        "futures_notional": portfolio.futures_notional,
+        "stock_by_bucket": portfolio.stock_by_bucket,
+        "delta_by_bucket": portfolio.delta_by_bucket,
+        "net_delta": portfolio.net_delta,
+        "net_delta_pct": portfolio.net_delta_pct,
+        "total_borrow": portfolio.total_borrow,
+        "tenor_by_index": portfolio.tenor_by_index,
+        "legs": [
+            {
+                "contract": leg.contract,
+                "tenor": leg.tenor,
+                "expiry": str(leg.expiry),
+                "dte_days": leg.dte_days,
+                "tenor_bucket": leg.tenor_bucket,
+                "notional": leg.notional,
+                "borrow": leg.borrow,
+            }
+            for leg in portfolio.legs
+        ],
+    }
+    if portfolio.futures_by_tenor:
+        portfolio_payload["futures_by_tenor"] = portfolio.futures_by_tenor
+
     return {
         "valuation_date": str(portfolio.valuation_date),
         "settings": {
@@ -1184,28 +1432,7 @@ def _summary_payload(run: StressRun) -> Dict[str, Any]:
             "combined": run.combined_mode,
             "stress_threshold_usd": round(portfolio.threshold_usd, 2),
         },
-        "portfolio": {
-            "stock_inventory": portfolio.stock_inventory,
-            "futures_notional": portfolio.futures_notional,
-            "stock_by_bucket": portfolio.stock_by_bucket,
-            "delta_by_bucket": portfolio.delta_by_bucket,
-            "net_delta": portfolio.net_delta,
-            "net_delta_pct": portfolio.net_delta_pct,
-            "total_borrow": portfolio.total_borrow,
-            "tenor_by_index": portfolio.tenor_by_index,
-            "legs": [
-                {
-                    "contract": leg.contract,
-                    "tenor": leg.tenor,
-                    "expiry": str(leg.expiry),
-                    "dte_days": leg.dte_days,
-                    "tenor_bucket": leg.tenor_bucket,
-                    "notional": leg.notional,
-                    "borrow": leg.borrow,
-                }
-                for leg in portfolio.legs
-            ],
-        },
+        "portfolio": portfolio_payload,
         "counts": {
             "total": len(run.results),
             "spot": len(run.family("spot")),
@@ -1254,6 +1481,17 @@ def write_markdown(run: StressRun, path: Path) -> None:
         f"({fmt_pct(portfolio.net_delta_pct)} of stock inventory).  \n"
         f"Total scaled borrow: **{portfolio.total_borrow:,.2f}**."
     )
+
+    if portfolio.futures_by_tenor:
+        lines.append("")
+        lines.append("## Futures notional by tenor")
+        lines.append("")
+        lines.append(
+            "| contract | " + " | ".join(TENORS) + " | total |"
+        )
+        lines.append("|---|" + "---:|" * (len(TENORS) + 1))
+        for row in portfolio_tenor_rows(portfolio):
+            lines.append("| " + " | ".join(str(cell) for cell in row) + " |")
 
     lines.append("")
     lines.append("## Expiry curve")
@@ -1390,9 +1628,29 @@ def _parse_pairs(text: str) -> Dict[str, str]:
     return pairs
 
 
+def _parse_notional_matrix(text: str) -> Dict[str, Dict[str, float]]:
+    """Parse ``IF.M1=-10000000,IF.M2=-20000000`` into a tenor matrix."""
+    matrix: Dict[str, Dict[str, float]] = {}
+    for key, value in _parse_pairs(text).items():
+        separator = "." if "." in key else "/" if "/" in key else None
+        if separator is None:
+            raise StressInputError(
+                f"cannot parse {key!r}; expected CONTRACT.TENOR=VALUE, "
+                "e.g. IF.M1=-10000000"
+            )
+        contract, tenor = key.split(separator, 1)
+        try:
+            matrix.setdefault(contract, {})[tenor] = float(value)
+        except ValueError:
+            raise StressInputError(f"{key}={value} is not a number")
+    return matrix
+
+
 def _build_input(args: argparse.Namespace) -> PortfolioInput:
-    """Start from the in-file ``CONFIG`` and apply command-line overrides."""
-    data: Dict[str, Any] = copy.deepcopy(CONFIG)
+    """Start from the in-file ``CONFIG`` (or ``--config`` file) and apply
+    command-line overrides."""
+    params = load_config(args.config) if args.config else {}
+    data: Dict[str, Any] = merge_config(CONFIG, params)
 
     if args.valuation_date:
         data["valuation_date"] = args.valuation_date
@@ -1406,6 +1664,12 @@ def _build_input(args: argparse.Namespace) -> PortfolioInput:
         data["futures_notional"] = {
             key: float(value) for key, value in _parse_pairs(args.futures).items()
         }
+        data.pop("futures_notional_by_tenor", None)
+    if args.futures_by_tenor:
+        data["futures_notional_by_tenor"] = _parse_notional_matrix(
+            args.futures_by_tenor
+        )
+        data.pop("futures_notional", None)
     if args.allocation:
         data["allocation"] = {
             key: float(value) for key, value in _parse_pairs(args.allocation).items()
@@ -1432,6 +1696,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
+    parser.add_argument(
+        "--config",
+        metavar="FILE",
+        help=(
+            "JSON parameter file merged over CONFIG, e.g. --config params.json "
+            "(entries you omit keep their CONFIG default)"
+        ),
+    )
     parser.add_argument("--valuation-date", help="YYYY-MM-DD")
     parser.add_argument(
         "--expiries",
@@ -1441,6 +1713,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--futures",
         help='e.g. "IH=-20000000,IF=-50000000,IC=-20000000,IM=-10000000"',
+    )
+    parser.add_argument(
+        "--futures-by-tenor",
+        metavar="LIST",
+        help=(
+            "per-tenor notionals instead of --futures, e.g. "
+            '"IF.M1=-5000000,IF.M2=-15000000,IF.Q1=-15000000,IF.Q2=-15000000"'
+        ),
     )
     parser.add_argument(
         "--allocation",

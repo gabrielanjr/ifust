@@ -317,5 +317,206 @@ class EmbeddedConfigTests(unittest.TestCase):
         self.assertIn("Scenarios: 15", text)
 
 
+class FuturesByTenorTests(unittest.TestCase):
+    """A book quoted per contract and tenor instead of one total per contract."""
+
+    MATRIX = {
+        "IH": {"M1": -20_000_000},
+        "IF": {
+            "M1": -5_000_000,
+            "M2": -15_000_000,
+            "Q1": -15_000_000,
+            "Q2": -15_000_000,
+        },
+        "IC": {"Q1": -20_000_000},
+        "IM": {"Q2": -10_000_000},
+    }
+
+    def matrix_input(self, matrix=None, totals=None, **overrides):
+        return demo_input(
+            futures_notional={} if totals is None else totals,
+            futures_notional_by_tenor=self.MATRIX if matrix is None else matrix,
+            **overrides,
+        )
+
+    def test_one_leg_per_position(self):
+        portfolio = ps.build_portfolio(self.matrix_input())
+        self.assertEqual(len(portfolio.legs), 7)
+        if_legs = [leg for leg in portfolio.legs if leg.contract == "IF"]
+        self.assertEqual([leg.tenor for leg in if_legs], ["M1", "M2", "Q1", "Q2"])
+        self.assertEqual([leg.dte_days for leg in if_legs], [9, 37, 100, 191])
+        self.assertEqual(
+            [leg.tenor_bucket for leg in if_legs], ["2W", "1M", "3M", "6M"]
+        )
+
+    def test_borrow_uses_each_leg_tenor(self):
+        portfolio = ps.build_portfolio(self.matrix_input())
+        by_key = {(leg.contract, leg.tenor): leg for leg in portfolio.legs}
+        self.assertAlmostEqual(
+            by_key[("IF", "M1")].borrow, 5_000_000 / 10_000 * 9 / 365
+        )
+        self.assertAlmostEqual(
+            by_key[("IF", "Q2")].borrow, 15_000_000 / 10_000 * 191 / 365
+        )
+        self.assertAlmostEqual(portfolio.total_borrow, 2_480.82191780, places=6)
+
+    def test_delta_is_the_sum_of_the_legs(self):
+        portfolio = ps.build_portfolio(self.matrix_input())
+        self.assertAlmostEqual(portfolio.futures_notional["IF"], -50_000_000)
+        self.assertAlmostEqual(portfolio.delta_by_bucket["CSI300"], -20_000_000)
+        self.assertAlmostEqual(portfolio.net_delta, 0.0)
+
+    def test_netting_a_tenor_keeps_the_borrow(self):
+        portfolio = ps.build_portfolio(
+            self.matrix_input({"IF": {"M1": -10_000_000, "M2": 10_000_000}})
+        )
+        self.assertEqual(len(portfolio.legs), 2)
+        self.assertAlmostEqual(portfolio.delta_by_bucket["CSI300"], 30_000_000)
+        self.assertAlmostEqual(portfolio.futures_notional["IF"], 0.0)
+        self.assertAlmostEqual(portfolio.total_borrow, 24.65753425 - 101.36986301, places=6)
+
+    def test_totals_must_agree_with_the_tenor_sum(self):
+        with self.assertRaises(ps.StressInputError):
+            ps.build_portfolio(
+                self.matrix_input(totals={"IF": -40_000_000})
+            )
+
+    def test_tenor_by_index_rejected_with_a_matrix(self):
+        with self.assertRaises(ps.StressInputError):
+            ps.build_portfolio(
+                self.matrix_input(tenor_by_index={"IF": "Q2"})
+            )
+
+    def test_unknown_tenor_rejected(self):
+        with self.assertRaises(ps.StressInputError):
+            ps.build_portfolio(self.matrix_input({"IF": {"M3": -1_000_000}}))
+
+    def test_unknown_contract_rejected(self):
+        with self.assertRaises(ps.StressInputError):
+            ps.build_portfolio(self.matrix_input({"IZ": {"M1": -1_000_000}}))
+
+    def test_flat_positions_are_skipped(self):
+        portfolio = ps.build_portfolio(
+            self.matrix_input({"IF": {"M1": 0, "M2": -50_000_000}})
+        )
+        self.assertEqual([leg.tenor for leg in portfolio.legs], ["M2"])
+        self.assertAlmostEqual(portfolio.futures_notional["IH"], 0.0)
+
+    def test_curve_marks_only_held_tenors(self):
+        portfolio = ps.build_portfolio(
+            self.matrix_input({"IF": {"Q2": -50_000_000}})
+        )
+        held = [row["tenor"] for row in portfolio.curve() if row["held"]]
+        self.assertEqual(held, ["Q2"])
+
+
+class ParameterFileTests(unittest.TestCase):
+    def setUp(self):
+        import json
+        import shutil
+        import uuid
+
+        self._json = json
+        self._dir = Path(__file__).resolve().parent / "_params_tmp"
+        self._dir.mkdir(parents=True, exist_ok=True)
+        self._name = uuid.uuid4().hex
+        self.addCleanup(shutil.rmtree, self._dir, True)
+
+    def write_params(self, payload):
+        path = self._dir / ("params_%s.json" % self._name)
+        with path.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(
+                payload if isinstance(payload, str) else self._json.dumps(payload)
+            )
+        return path
+
+    def test_shipped_parameter_file(self):
+        params = ps.load_config(Path(__file__).resolve().parents[1] / "params.json")
+        portfolio = ps.build_portfolio(
+            ps.PortfolioInput.from_dict(ps.merge_config(ps.CONFIG, params))
+        )
+        self.assertEqual(len(portfolio.legs), 7)
+        self.assertAlmostEqual(portfolio.net_delta, 0.0)
+        self.assertAlmostEqual(portfolio.futures_notional["IF"], -50_000_000)
+
+    def test_matrix_replaces_the_default_totals(self):
+        merged = ps.merge_config(
+            ps.CONFIG, {"futures_notional_by_tenor": {"IF": {"M1": -1_000_000}}}
+        )
+        self.assertNotIn("futures_notional", merged)
+        self.assertIn("futures_notional_by_tenor", merged)
+
+    def test_totals_replace_the_default_matrix(self):
+        base = dict(ps.CONFIG)
+        base["futures_notional_by_tenor"] = {"IF": {"M1": -1_000_000}}
+        merged = ps.merge_config(base, {"futures_notional": {"IF": -2_000_000}})
+        self.assertNotIn("futures_notional_by_tenor", merged)
+
+    def test_unknown_key_rejected(self):
+        path = self.write_params({"stok_inventory": 1})
+        with self.assertRaises(ps.StressInputError):
+            ps.load_config(path)
+
+    def test_invalid_json_rejected(self):
+        path = self.write_params('{"stock_inventory": ')
+        with self.assertRaises(ps.StressInputError):
+            ps.load_config(path)
+
+    def test_missing_file_rejected(self):
+        with self.assertRaises(ps.StressInputError):
+            ps.load_config(self._dir / "nope.json")
+
+    def test_partial_file_keeps_config_defaults(self):
+        path = self.write_params({"stock_inventory": 50_000_000})
+        params = ps.load_config(path)
+        portfolio = ps.build_portfolio(
+            ps.PortfolioInput.from_dict(ps.merge_config(ps.CONFIG, params))
+        )
+        self.assertEqual(portfolio.stock_inventory, 50_000_000)
+        self.assertAlmostEqual(portfolio.total_futures_notional, -100_000_000)
+        self.assertAlmostEqual(portfolio.threshold_usd, 5_000_000)
+
+    def test_cli_runs_from_parameter_file(self):
+        import contextlib
+        import io
+
+        path = self.write_params(
+            {
+                "valuation_date": "2026-12-09",
+                "expiries": {
+                    "M1": "2026-12-18",
+                    "M2": "2027-01-15",
+                    "Q1": "2027-03-19",
+                    "Q2": "2027-06-18",
+                },
+                "stock_inventory": 100_000_000,
+                "futures_notional_by_tenor": {"IF": {"M1": -50_000_000}},
+                "stress_threshold_pct": 5,
+            }
+        )
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = ps.main(
+                ["--config", str(path), "--no-files", "--borrow-set", "core",
+                 "--combined", "none"]
+            )
+        self.assertEqual(code, 0)
+        text = buffer.getvalue()
+        self.assertIn("Scenarios: 15", text)
+        self.assertIn("Futures notional by contract and tenor", text)
+        self.assertIn("-50,000,000", text)
+
+    def test_cli_reports_a_broken_parameter_file(self):
+        import contextlib
+        import io
+
+        path = self.write_params({"nope": 1})
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = ps.main(["--config", str(path), "--no-files"])
+        self.assertEqual(code, 2)
+        self.assertIn("unknown key", stderr.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

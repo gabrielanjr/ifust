@@ -5,7 +5,7 @@ English first, 中文在后。英文精简版可单独看 [README_en.md](README_
 一个单文件、零依赖的测算工具：把 A 股现货 + IH/IF/IC/IM 空头的组合，在 **spot**、**borrow**、
 **spot + borrow** 三类冲击下重新估值，并把每个超过损失阈值的场景标出来。
 
-`portfolio_stress.py` · Python 3.6+ · 仅标准库 · 28 项测试 · 1,689 个情景
+`portfolio_stress.py` · Python 3.6+ · 仅标准库 · 47 项测试 · 1,689 个情景
 
 ---
 
@@ -22,10 +22,13 @@ Linear factor model, no instrument-level re-pricing:
 | Total | Delta + Borrow | — |
 
 ```
-borrow       = -notional / 10,000 × dte / 365                      (USD)
-Delta_bucket = stock_bucket + mapped futures notional  (IH→SSE50, IF→CSI300, IC→CSI500, IM→CSI1000)
+borrow       = -notional_leg / 10,000 × dte_leg / 365      (USD, per leg)
+Delta_bucket = stock_bucket + sum(futures legs mapped to the bucket)  (IH→SSE50, IF→CSI300, IC→CSI500, IM→CSI1000)
 Net delta bias = stock inventory + sum(index futures notional)
 ```
+
+A contract given per tenor contributes **one leg per tenor**, so a calendar spread adds borrow
+exposure on every leg while its deltas net inside the bucket.
 
 `SMALL` is cash-only (no futures map to it), so a small-cap dislocation is pure delta.
 Entry points: `CONFIG`, `build_portfolio()`, `build_spot_scenarios()`, `build_borrow_scenarios()`,
@@ -35,24 +38,48 @@ Entry points: `CONFIG`, `build_portfolio()`, `build_spot_scenarios()`, `build_bo
 
 ```powershell
 cd D:\quant\portfolio_stress
-python portfolio_stress.py --out outputs\demo     # 1,689 scenarios + 3 files
-python portfolio_stress.py --no-files             # console only
-python portfolio_stress.py --help                 # every CONFIG field as a flag
+python portfolio_stress.py --config params.json --out outputs\demo   # parameter file
+python portfolio_stress.py --no-files                                # console only
+python portfolio_stress.py --help                                    # every field as a flag
 ```
 
-For a normal run only the `CONFIG` block at the top of the file is edited:
+**Recommended: keep the parameters in a JSON file.** Edit `params.json`, then run
+`--config params.json`; the run is reproducible from that file:
+
+```json
+{
+  "valuation_date": "2026-12-09",
+  "expiries": {"M1": "2026-12-18", "M2": "2027-01-15", "Q1": "2027-03-19", "Q2": "2027-06-18"},
+  "stock_inventory": 100000000,
+  "futures_notional_by_tenor": {
+    "IH": {"M1": -20000000},
+    "IF": {"M1": -5000000, "M2": -15000000, "Q1": -15000000, "Q2": -15000000}
+  },
+  "allocation": {"SSE50": 0.30, "CSI300": 0.30, "CSI500": 0.20, "CSI1000": 0.10},
+  "stress_threshold_pct": 5
+}
+```
+
+The file is merged over the in-file `CONFIG`: omitted keys keep their default, named keys win, and
+an unknown key is an error. Flags (`--futures-by-tenor "IF.M1=-5000000,..."`, `--threshold-pct 4`)
+override either source for one-off runs.
 
 | Key | Meaning | Default |
 |---|---|---|
 | `valuation_date` | 测算日 | `2026-12-09` |
 | `expiries` | M1/M2/Q1/Q2, must increase | 2026-12-18 … 2027-06-18 |
 | `stock_inventory` | target stock inventory, USD | 100,000,000 |
-| `futures_notional` | IH/IF/IC/IM, negative = short | −20m / −50m / −20m / −10m |
+| `futures_notional` | one total per contract, negative = short | −20m / −50m / −20m / −10m |
+| `futures_notional_by_tenor` | notional per contract **and** tenor, e.g. `{"IF": {"M1": -5e6, "Q2": -15e6}}`; replaces `futures_notional` | — |
 | `allocation` | four weights; SMALL = 1 − sum; omit ⇒ 20% each | 30/30/20/10 |
-| `tenor_by_index` | curve per contract | IH→M1, IF→M2, IC→Q1, IM→Q2 |
+| `tenor_by_index` | curve per contract (total-per-contract form only) | IH→M1, IF→M2, IC→Q1, IM→Q2 |
 | `stress_threshold_usd` | loss threshold (or `stress_threshold_pct`) | 5 m (5% of stock) |
 
-Tests: `python -m unittest discover -s tests -v` → 28 OK.
+Give the futures book in **one** of the two forms: with the per-tenor matrix each open position is
+its own borrow leg (own dte, tenor bucket, borrow), while the bucket delta is the sum of its legs.
+If a file carries both, the totals must equal the tenor sums.
+
+Tests: `python -m unittest discover -s tests -v` → 47 OK.
 
 ### 3. Scenarios
 
@@ -92,8 +119,8 @@ into delta by bucket and borrow by contract/tenor.
 | File | Demo size | Content |
 |---|---:|---|
 | `scenario_results.csv` | 500 KB, 1,689 × 19 | every scenario: ids, tags, 5 spot moves, 4 borrow moves, P&L, loss, breach |
-| `summary.json` | 6 KB | settings, portfolio, counts, worst_by_family, worst_overall, breaches |
-| `report.md` | 8 KB | portfolio, curve, legs, spot table, worst 20 borrow / combined, breach list |
+| `summary.json` | 6 KB | settings, portfolio (deltas, legs, `futures_by_tenor` in the per-tenor form), counts, worst_by_family, worst_overall, breaches |
+| `report.md` | 8 KB | portfolio, futures-by-tenor matrix (per-tenor form), curve, legs, spot table, worst 20 borrow / combined, breach list |
 
 Sample: `samples/stress_report_20261209_105910.md`.
 
@@ -101,8 +128,10 @@ Sample: `samples/stress_report_20261209_105910.md`.
 
 Absolute (not relative) borrow shocks because there is no borrow-level input; delta netted per
 bucket (five factors, explainable); borrow scaled by dte/365 with no discounting so the formula
-reconciles by hand; threshold defaults to 5% of stock; history replay is a deliberate
-`NotImplementedError` placeholder; stdlib only, Python 3.6+; all files UTF-8 **without BOM**.
+reconciles by hand; threshold defaults to 5% of stock; the futures book can be given as one total
+per contract or per tenor — the per-tenor matrix is preferred, because only it puts each rolled
+position on its real expiry and makes the borrow shocks distinguishable; history replay is a
+deliberate `NotImplementedError` placeholder; stdlib only, Python 3.6+; all files UTF-8 **without BOM**.
 
 ---
 
@@ -119,10 +148,13 @@ reconciles by hand; threshold defaults to 5% of stock; history replay is a delib
 | 合计 | Delta + Borrow | — |
 
 ```
-borrow       = -期货名义 / 10,000 × (到期日 - 测算日) / 365        （USD）
-Delta_bucket = 该桶股票库存 + 映射到该桶的期货名义（IH→SSE50，IF→CSI300，IC→CSI500，IM→CSI1000）
+borrow       = -该腿期货名义 / 10,000 × (到期日 - 测算日) / 365        （USD，逐腿计算）
+Delta_bucket = 该桶股票库存 + 映射到该桶的各条期货腿之和（IH→SSE50，IF→CSI300，IC→CSI500，IM→CSI1000）
 Target net delta bias = 股票库存 + 四个期货名义之和
 ```
+
+按期限录入的合约会拆成**每个期限一条腿**：日历价差在桶内 delta 相抵，但每条腿仍各自承担
+自己的 dte / tenor bucket / borrow，所以 basis 风险不会被抵消掉。
 
 Small Caps 只有现货、没有对应期货，所以小盘杀跌全靠 delta 体现。主要入口：`CONFIG`、
 `build_portfolio()`、`build_spot_scenarios()`、`build_borrow_scenarios()`、`run_stress()`、
@@ -132,25 +164,47 @@ Small Caps 只有现货、没有对应期货，所以小盘杀跌全靠 delta �
 
 ```powershell
 cd D:\quant\portfolio_stress
-python portfolio_stress.py --out outputs\demo     # 跑 1,689 个情景并写三份报告
-python portfolio_stress.py --no-files             # 只打印控制台
-python portfolio_stress.py --help                 # CONFIG 里每个字段都对应一个命令行参数
+python portfolio_stress.py --config params.json --out outputs\demo   # 用参数文件跑
+python portfolio_stress.py --no-files                               # 只打印控制台
+python portfolio_stress.py --help                                   # 每个字段都对应一个命令行参数
 ```
 
-日常只需要改文件顶部的 `CONFIG`：
+**推荐把参数放在独立 JSON 文件里。** 每次运行前只改 `params.json`，再跑
+`--config params.json` 即可，这次测算完全由该文件复现：
+
+```json
+{
+  "valuation_date": "2026-12-09",
+  "expiries": {"M1": "2026-12-18", "M2": "2027-01-15", "Q1": "2027-03-19", "Q2": "2027-06-18"},
+  "stock_inventory": 100000000,
+  "futures_notional_by_tenor": {
+    "IH": {"M1": -20000000},
+    "IF": {"M1": -5000000, "M2": -15000000, "Q1": -15000000, "Q2": -15000000}
+  },
+  "allocation": {"SSE50": 0.30, "CSI300": 0.30, "CSI500": 0.20, "CSI1000": 0.10},
+  "stress_threshold_pct": 5
+}
+```
+
+JSON 会覆盖文件内的 `CONFIG`：没写的字段保持默认，写了的以 JSON 为准；**写错字段名会直接报错**
+（不会悄悄忽略）。临时改一两个数可以叠加命令行参数，例如 `--futures-by-tenor "IF.M1=-5000000,..."`、
+`--threshold-pct 4`。
 
 | 字段 | 含义 | 默认 |
 |---|---|---|
 | `valuation_date` | 测算日 | `2026-12-09` |
 | `expiries` | M1/M2/Q1/Q2 四个到期日，必须递增 | 2026-12-18 … 2027-06-18 |
 | `stock_inventory` | 目标股票库存 USD | 100,000,000 |
-| `futures_notional` | IH/IF/IC/IM 名义，负数 = 空头 | −20m / −50m / −20m / −10m |
+| `futures_notional` | 每个品种一个总名义，负数 = 空头 | −20m / −50m / −20m / −10m |
+| `futures_notional_by_tenor` | 按**品种 + 期限**给名义，如 `{"IF": {"M1": -5e6, "Q2": -15e6}}`；与 `futures_notional` 二选一 | — |
 | `allocation` | 四个权重，SMALL = 1 − 之和；不写则五个桶各 20% | 30/30/20/10 |
-| `tenor_by_index` | 每个品种挂哪条曲线 | IH→M1，IF→M2，IC→Q1，IM→Q2 |
+| `tenor_by_index` | 每个品种挂哪条曲线（仅"每品种一个总名义"时用） | IH→M1，IF→M2，IC→Q1，IM→Q2 |
 | `stress_threshold_usd` | 损失阈值（也可写 `stress_threshold_pct`） | 5m（股票的 5%） |
 
-只改一两个字段、不动代码：`--futures "IH=-25000000,..."`、`--threshold-pct 4`、
-`--borrow-set core` 等。测试：`python -m unittest discover -s tests -v`，28 项全绿。
+期货头寸**二选一**录入：按期限矩阵录入时，每个持仓都是独立的一条 borrow 腿（各自的 dte、
+tenor bucket、borrow），桶内 delta 取各腿之和；如果两种都写，总额必须等于各期限之和，否则直接报错。
+
+测试：`python -m unittest discover -s tests -v`，47 项全绿。
 
 ### 3. 情景定义
 
@@ -208,8 +262,8 @@ Tenor bucket（到期日 − 测算日，天）：`<15` 2W · `15–44` 1M · `4
 | 文件 | 示例大小 | 内容 |
 |---|---:|---|
 | `scenario_results.csv` | 约 500 KB，1,689 行 × 19 列 | 每个情景：id、family、标签、5 个 spot 冲击、4 个 borrow 冲击、delta/borrow/合计 P&L、loss、loss%、是否 breach —— 可直接在 Excel 里透视 |
-| `summary.json` | 6 KB | `settings`、`portfolio`（delta、四条 leg）、`counts`、`worst_by_family`、`worst_overall`、`breaches`（最差 20） |
-| `report.md` | 8 KB | 可直接阅读的报告：组合、到期曲线、借券腿、spot 表、最差 20 个 borrow、最差 20 个组合、突破清单 |
+| `summary.json` | 6 KB | `settings`、`portfolio`（delta、各条 leg；按期限录入时含 `futures_by_tenor`）、`counts`、`worst_by_family`、`worst_overall`、`breaches`（最差 20） |
+| `report.md` | 8 KB | 可直接阅读的报告：组合、期货分期限矩阵（按期限录入时）、到期曲线、借券腿、spot 表、最差 20 个 borrow、最差 20 个组合、突破清单 |
 
 现成样例：`samples/stress_report_20261209_105910.md`。
 
@@ -227,6 +281,9 @@ Tenor bucket（到期日 − 测算日，天）：`<15` 2W · `15–44` 1M · `4
 - **History replay 是明确的占位。** `run_history_replay()` 抛 `NotImplementedError`：历史窗口、
   现货序列、借券曲线到四个合约的映射都还没定，定了以后接同一个 `Scenario` / `ScenarioResult`
   管线即可，报告代码不用改。
+- **期货头寸支持两种录入方式。** 只给"每个品种一个总名义"（`futures_notional` + `tenor_by_index`）
+  足以描述简单对冲；但真实组合会跨期限展期，只知道总额就会把整个头寸压在同一个到期日上，
+  所有 borrow 情景都会被算错。因此按期限的矩阵是推荐口径；两种都写时会交叉校验总额。
 - **单文件、只用标准库、支持 Python 3.6，不依赖 `dataclasses`。** 3.6 没有 `dataclasses` 包，
   所以值对象（input / leg / scenario / result）全部继承文件里一个约 60 行的 `Record` 基类：
   字段声明式、可冻结、支持位置或关键字传参，`==` / `repr` / `hash` 与 `@dataclass(frozen=True)` 行为一致。
