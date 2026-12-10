@@ -158,8 +158,7 @@ CONFIG: Dict[str, Any] = {
 #  Optional, precise form: notional per contract AND tenor (USD, negative =
 #  short).  Use this INSTEAD of "futures_notional" when one contract sits on
 #  several expiries: borrow is then computed per leg and the delta of that
-#  bucket is the sum of its legs.  A JSON parameter file (--config) is the
-#  easiest way to supply it, see params.json.
+#  bucket is the sum of its legs.
     # "futures_notional_by_tenor": {
     #     "IF": {"M1": -5_000_000, "M2": -15_000_000,
     #            "Q1": -15_000_000, "Q2": -15_000_000},
@@ -375,82 +374,6 @@ def resolve_allocation(
         raise StressInputError(f"allocation sums to {total:.6f}, expected 1.0")
     # Re-normalise away floating point dust so the report adds up exactly.
     return {bucket: value / total for bucket, value in result.items()}
-
-
-# ---------------------------------------------------------------------------
-# Parameter file (JSON)
-# ---------------------------------------------------------------------------
-
-# Sections merged key by key instead of being replaced wholesale, so a
-# parameter file only has to name the entries it changes.
-_SECTION_KEYS: Tuple[str, ...] = (
-    "expiries",
-    "futures_notional",
-    "futures_notional_by_tenor",
-    "allocation",
-    "tenor_by_index",
-)
-
-
-def load_config(path: Union[str, Path]) -> Dict[str, Any]:
-    """Read a JSON parameter file, rejecting unknown top-level keys."""
-    try:
-        text = Path(path).read_text(encoding="utf-8-sig")
-    except IOError as exc:
-        raise StressInputError(f"cannot read parameter file {path}: {exc}")
-
-    try:
-        data = json.loads(text)
-    except ValueError as exc:
-        raise StressInputError(f"{path} is not valid JSON: {exc}")
-
-    if not isinstance(data, dict):
-        raise StressInputError(
-            f"{path} must hold a JSON object, got {type(data).__name__}"
-        )
-
-    known = set(CONFIG) | set(_SECTION_KEYS) | {"stress_threshold_pct"}
-    unknown = sorted(set(data) - known)
-    if unknown:
-        raise StressInputError(
-            f"unknown key(s) in {path}: {unknown}; "
-            f"expected a subset of {sorted(known)}"
-        )
-    return data
-
-
-def _merge_section(base: Any, override: Any) -> Any:
-    if isinstance(base, dict) and isinstance(override, dict):
-        merged = copy.deepcopy(base)
-        merged.update(copy.deepcopy(override))
-        return merged
-    return copy.deepcopy(override)
-
-
-def merge_config(
-    base: Mapping[str, Any], override: Mapping[str, Any]
-) -> Dict[str, Any]:
-    """Deep-merge a parameter file over the in-file ``CONFIG`` defaults.
-
-    ``futures_notional`` and ``futures_notional_by_tenor`` are alternatives: a
-    file that supplies one drops the default of the other so the two forms
-    never collide by accident.  A file that supplies both is cross-checked by
-    :func:`build_portfolio`.
-    """
-    merged = copy.deepcopy(dict(base))
-    provided = set(override)
-
-    for key, value in override.items():
-        if key == "futures_notional_by_tenor" and "futures_notional" not in provided:
-            merged.pop("futures_notional", None)
-        elif key == "futures_notional" and "futures_notional_by_tenor" not in provided:
-            merged.pop("futures_notional_by_tenor", None)
-
-        if key in _SECTION_KEYS:
-            merged[key] = _merge_section(merged.get(key, {}), value)
-        else:
-            merged[key] = copy.deepcopy(value)
-    return merged
 
 
 # ---------------------------------------------------------------------------
@@ -1647,10 +1570,8 @@ def _parse_notional_matrix(text: str) -> Dict[str, Dict[str, float]]:
 
 
 def _build_input(args: argparse.Namespace) -> PortfolioInput:
-    """Start from the in-file ``CONFIG`` (or ``--config`` file) and apply
-    command-line overrides."""
-    params = load_config(args.config) if args.config else {}
-    data: Dict[str, Any] = merge_config(CONFIG, params)
+    """Start from the in-file ``CONFIG`` and apply command-line overrides."""
+    data: Dict[str, Any] = copy.deepcopy(CONFIG)
 
     if args.valuation_date:
         data["valuation_date"] = args.valuation_date
@@ -1695,14 +1616,6 @@ def build_parser() -> argparse.ArgumentParser:
             "book. Runs the in-file CONFIG by default."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-    )
-    parser.add_argument(
-        "--config",
-        metavar="FILE",
-        help=(
-            "JSON parameter file merged over CONFIG, e.g. --config params.json "
-            "(entries you omit keep their CONFIG default)"
-        ),
     )
     parser.add_argument("--valuation-date", help="YYYY-MM-DD")
     parser.add_argument(

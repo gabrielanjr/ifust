@@ -409,113 +409,21 @@ class FuturesByTenorTests(unittest.TestCase):
         held = [row["tenor"] for row in portfolio.curve() if row["held"]]
         self.assertEqual(held, ["Q2"])
 
-
-class ParameterFileTests(unittest.TestCase):
-    def setUp(self):
-        import json
-        import shutil
-        import uuid
-
-        self._json = json
-        self._dir = Path(__file__).resolve().parent / "_params_tmp"
-        self._dir.mkdir(parents=True, exist_ok=True)
-        self._name = uuid.uuid4().hex
-        self.addCleanup(shutil.rmtree, self._dir, True)
-
-    def write_params(self, payload):
-        path = self._dir / ("params_%s.json" % self._name)
-        with path.open("w", encoding="utf-8", newline="\n") as handle:
-            handle.write(
-                payload if isinstance(payload, str) else self._json.dumps(payload)
-            )
-        return path
-
-    def test_shipped_parameter_file(self):
-        params = ps.load_config(Path(__file__).resolve().parents[1] / "params.json")
-        portfolio = ps.build_portfolio(
-            ps.PortfolioInput.from_dict(ps.merge_config(ps.CONFIG, params))
-        )
-        self.assertEqual(len(portfolio.legs), 7)
-        self.assertAlmostEqual(portfolio.net_delta, 0.0)
-        self.assertAlmostEqual(portfolio.futures_notional["IF"], -50_000_000)
-
-    def test_matrix_replaces_the_default_totals(self):
-        merged = ps.merge_config(
-            ps.CONFIG, {"futures_notional_by_tenor": {"IF": {"M1": -1_000_000}}}
-        )
-        self.assertNotIn("futures_notional", merged)
-        self.assertIn("futures_notional_by_tenor", merged)
-
-    def test_totals_replace_the_default_matrix(self):
-        base = dict(ps.CONFIG)
-        base["futures_notional_by_tenor"] = {"IF": {"M1": -1_000_000}}
-        merged = ps.merge_config(base, {"futures_notional": {"IF": -2_000_000}})
-        self.assertNotIn("futures_notional_by_tenor", merged)
-
-    def test_unknown_key_rejected(self):
-        path = self.write_params({"stok_inventory": 1})
-        with self.assertRaises(ps.StressInputError):
-            ps.load_config(path)
-
-    def test_invalid_json_rejected(self):
-        path = self.write_params('{"stock_inventory": ')
-        with self.assertRaises(ps.StressInputError):
-            ps.load_config(path)
-
-    def test_missing_file_rejected(self):
-        with self.assertRaises(ps.StressInputError):
-            ps.load_config(self._dir / "nope.json")
-
-    def test_partial_file_keeps_config_defaults(self):
-        path = self.write_params({"stock_inventory": 50_000_000})
-        params = ps.load_config(path)
-        portfolio = ps.build_portfolio(
-            ps.PortfolioInput.from_dict(ps.merge_config(ps.CONFIG, params))
-        )
-        self.assertEqual(portfolio.stock_inventory, 50_000_000)
-        self.assertAlmostEqual(portfolio.total_futures_notional, -100_000_000)
-        self.assertAlmostEqual(portfolio.threshold_usd, 5_000_000)
-
-    def test_cli_runs_from_parameter_file(self):
+    def test_cli_matrix_flag(self):
         import contextlib
         import io
 
-        path = self.write_params(
-            {
-                "valuation_date": "2026-12-09",
-                "expiries": {
-                    "M1": "2026-12-18",
-                    "M2": "2027-01-15",
-                    "Q1": "2027-03-19",
-                    "Q2": "2027-06-18",
-                },
-                "stock_inventory": 100_000_000,
-                "futures_notional_by_tenor": {"IF": {"M1": -50_000_000}},
-                "stress_threshold_pct": 5,
-            }
-        )
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
             code = ps.main(
-                ["--config", str(path), "--no-files", "--borrow-set", "core",
-                 "--combined", "none"]
+                ["--no-files", "--borrow-set", "core", "--combined", "none",
+                 "--futures-by-tenor",
+                 "IF.M1=-5000000,IF.M2=-15000000,IF.Q1=-15000000,IF.Q2=-15000000"]
             )
         self.assertEqual(code, 0)
         text = buffer.getvalue()
-        self.assertIn("Scenarios: 15", text)
         self.assertIn("Futures notional by contract and tenor", text)
-        self.assertIn("-50,000,000", text)
-
-    def test_cli_reports_a_broken_parameter_file(self):
-        import contextlib
-        import io
-
-        path = self.write_params({"nope": 1})
-        stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
-            code = ps.main(["--config", str(path), "--no-files"])
-        self.assertEqual(code, 2)
-        self.assertIn("unknown key", stderr.getvalue())
+        self.assertIn("-15,000,000", text)
 
 
 if __name__ == "__main__":

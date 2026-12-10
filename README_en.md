@@ -4,7 +4,7 @@ A single-file, dependency-free tool that re-prices a China equity book (cash + I
 under **spot**, **borrow** and **spot + borrow** shocks, and flags every scenario that breaches a
 loss threshold.
 
-`portfolio_stress.py` · Python 3.6+ · standard library only · 47 tests · 1,689 scenarios
+`portfolio_stress.py` · Python 3.6+ · standard library only · 39 tests · 1,689 scenarios
 
 ## 1. What this is
 
@@ -37,38 +37,30 @@ Main entry points: `CONFIG` (inputs), `build_portfolio()`, `build_spot_scenarios
 
 ```powershell
 cd D:\quant\portfolio_stress
-python portfolio_stress.py --config params.json --out outputs\demo   # parameter file
-python portfolio_stress.py                                           # in-file CONFIG
-python portfolio_stress.py --no-files                                # console only
-python portfolio_stress.py --help                                    # every field as a flag
+python portfolio_stress.py --out outputs\demo     # 1,689 scenarios + 3 report files
+python portfolio_stress.py                        # same, into outputs\stress_<timestamp>\
+python portfolio_stress.py --no-files             # console only
+python portfolio_stress.py --help                 # every CONFIG field as a flag
 ```
 
-**Recommended: keep the parameters in a JSON file.** Edit `params.json` (copy it per book), then
-run `--config params.json`. Nothing else has to change, and the run is reproducible from that file:
+All inputs live in the `CONFIG` dict at the top of `portfolio_stress.py` (search for
+`# EDIT HERE`). Edit that block and run the script — there is no separate config file to keep in
+sync. It is plain Python, so comments and `_` digit separators are legal:
 
-```json
-{
-  "valuation_date": "2026-12-09",
-  "expiries": {"M1": "2026-12-18", "M2": "2027-01-15", "Q1": "2027-03-19", "Q2": "2027-06-18"},
-  "stock_inventory": 100000000,
-  "futures_notional_by_tenor": {
-    "IH": {"M1": -20000000},
-    "IF": {"M1": -5000000, "M2": -15000000, "Q1": -15000000, "Q2": -15000000}
-  },
-  "allocation": {"SSE50": 0.30, "CSI300": 0.30, "CSI500": 0.20, "CSI1000": 0.10},
-  "stress_threshold_pct": 5
+```python
+CONFIG = {
+    "valuation_date": "2026-12-09",
+    "expiries": {"M1": "2026-12-18", "M2": "2027-01-15",
+                 "Q1": "2027-03-19", "Q2": "2027-06-18"},
+    "stock_inventory": 100_000_000,
+    "futures_notional_by_tenor": {          # one entry per contract and tenor
+        "IH": {"M1": -20_000_000},
+        "IF": {"M1": -5_000_000, "M2": -15_000_000,
+               "Q1": -15_000_000, "Q2": -15_000_000},
+    },
+    "allocation": {"SSE50": 0.30, "CSI300": 0.30, "CSI500": 0.20, "CSI1000": 0.10},
+    "stress_threshold_pct": 5,
 }
-```
-
-The file is merged over the in-file `CONFIG`: keys you omit keep their default, keys you name win,
-and an unknown key is an error (a typo never passes silently). Outputs still go to
-`outputs/stress_<timestamp>/` unless `--out DIR` is given.
-
-Flags stay available for one-off overrides on top of either source:
-
-```powershell
-python portfolio_stress.py --config params.json --valuation-date 2026-12-10 --threshold-pct 4
-python portfolio_stress.py --futures-by-tenor "IF.M1=-5000000,IF.M2=-15000000" --no-files
 ```
 
 | Key | Meaning | Default |
@@ -77,17 +69,24 @@ python portfolio_stress.py --futures-by-tenor "IF.M1=-5000000,IF.M2=-15000000" -
 | `expiries` | four expiries M1/M2/Q1/Q2, must be increasing | 2026-12-18 … 2027-06-18 |
 | `stock_inventory` | target stock inventory, USD | 100,000,000 |
 | `futures_notional` | one total per contract, negative = short | −20m / −50m / −20m / −10m |
-| `futures_notional_by_tenor` | notional per contract **and** tenor, e.g. `{"IF": {"M1": -5e6, "Q2": -15e6}}`; replaces `futures_notional` | — |
+| `futures_notional_by_tenor` | notional per contract **and** tenor, e.g. `{"IF": {"M1": -5e6, "Q2": -15e6}}`; use instead of `futures_notional` | — |
 | `allocation` | SSE50/CSI300/CSI500/CSI1000 weights; SMALL = 1 − sum; omit ⇒ 20% each | 30/30/20/10 |
 | `tenor_by_index` | which curve each contract sits on (total-per-contract form only) | IH→M1, IF→M2, IC→Q1, IM→Q2 |
 | `stress_threshold_usd` | loss threshold (or `stress_threshold_pct`) | 5 m (5% of stock) |
 
 Give the futures book in **one** of the two forms. With `futures_notional_by_tenor` every open
 position becomes its own borrow leg — its own dte, tenor bucket and borrow — while the bucket delta
-is the sum of its legs, so a calendar spread can be delta-neutral and still carry basis risk. If a
-file carries both forms, the totals must equal the tenor sums or the run stops with an error.
+is the sum of its legs, so a calendar spread can be delta-neutral and still carry basis risk. If
+`CONFIG` carries both forms, the totals must equal the tenor sums or the run stops with an error.
 
-Run the tests with `python -m unittest discover -s tests -v` (47 tests, all green).
+Flags stay available for one-off overrides without touching `CONFIG`:
+
+```powershell
+python portfolio_stress.py --valuation-date 2026-12-10 --threshold-pct 4 --out outputs\weak
+python portfolio_stress.py --futures-by-tenor "IF.M1=-5000000,IF.M2=-15000000" --no-files
+```
+
+Run the tests with `python -m unittest discover -s tests -v` (39 tests, all green).
 
 ## 3. Scenarios
 

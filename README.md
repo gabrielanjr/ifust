@@ -5,7 +5,7 @@ English first, 中文在后。英文精简版可单独看 [README_en.md](README_
 一个单文件、零依赖的测算工具：把 A 股现货 + IH/IF/IC/IM 空头的组合，在 **spot**、**borrow**、
 **spot + borrow** 三类冲击下重新估值，并把每个超过损失阈值的场景标出来。
 
-`portfolio_stress.py` · Python 3.6+ · 仅标准库 · 47 项测试 · 1,689 个情景
+`portfolio_stress.py` · Python 3.6+ · 仅标准库 · 39 项测试 · 1,689 个情景
 
 ---
 
@@ -38,31 +38,30 @@ Entry points: `CONFIG`, `build_portfolio()`, `build_spot_scenarios()`, `build_bo
 
 ```powershell
 cd D:\quant\portfolio_stress
-python portfolio_stress.py --config params.json --out outputs\demo   # parameter file
-python portfolio_stress.py --no-files                                # console only
-python portfolio_stress.py --help                                    # every field as a flag
+python portfolio_stress.py --out outputs\demo     # 1,689 scenarios + 3 files
+python portfolio_stress.py --no-files             # console only
+python portfolio_stress.py --help                 # every field as a flag
 ```
 
-**Recommended: keep the parameters in a JSON file.** Edit `params.json`, then run
-`--config params.json`; the run is reproducible from that file:
+All inputs live in the `CONFIG` dict at the top of `portfolio_stress.py` (search for
+`# EDIT HERE`). Edit that block and run the script — no separate config file, nothing to keep in
+sync. It is plain Python, so comments and `_` digit separators are legal:
 
-```json
-{
-  "valuation_date": "2026-12-09",
-  "expiries": {"M1": "2026-12-18", "M2": "2027-01-15", "Q1": "2027-03-19", "Q2": "2027-06-18"},
-  "stock_inventory": 100000000,
-  "futures_notional_by_tenor": {
-    "IH": {"M1": -20000000},
-    "IF": {"M1": -5000000, "M2": -15000000, "Q1": -15000000, "Q2": -15000000}
-  },
-  "allocation": {"SSE50": 0.30, "CSI300": 0.30, "CSI500": 0.20, "CSI1000": 0.10},
-  "stress_threshold_pct": 5
+```python
+CONFIG = {
+    "valuation_date": "2026-12-09",
+    "expiries": {"M1": "2026-12-18", "M2": "2027-01-15",
+                 "Q1": "2027-03-19", "Q2": "2027-06-18"},
+    "stock_inventory": 100_000_000,
+    "futures_notional_by_tenor": {          # one entry per contract and tenor
+        "IH": {"M1": -20_000_000},
+        "IF": {"M1": -5_000_000, "M2": -15_000_000,
+               "Q1": -15_000_000, "Q2": -15_000_000},
+    },
+    "allocation": {"SSE50": 0.30, "CSI300": 0.30, "CSI500": 0.20, "CSI1000": 0.10},
+    "stress_threshold_pct": 5,
 }
 ```
-
-The file is merged over the in-file `CONFIG`: omitted keys keep their default, named keys win, and
-an unknown key is an error. Flags (`--futures-by-tenor "IF.M1=-5000000,..."`, `--threshold-pct 4`)
-override either source for one-off runs.
 
 | Key | Meaning | Default |
 |---|---|---|
@@ -70,16 +69,19 @@ override either source for one-off runs.
 | `expiries` | M1/M2/Q1/Q2, must increase | 2026-12-18 … 2027-06-18 |
 | `stock_inventory` | target stock inventory, USD | 100,000,000 |
 | `futures_notional` | one total per contract, negative = short | −20m / −50m / −20m / −10m |
-| `futures_notional_by_tenor` | notional per contract **and** tenor, e.g. `{"IF": {"M1": -5e6, "Q2": -15e6}}`; replaces `futures_notional` | — |
+| `futures_notional_by_tenor` | notional per contract **and** tenor, e.g. `{"IF": {"M1": -5e6, "Q2": -15e6}}`; use instead of `futures_notional` | — |
 | `allocation` | four weights; SMALL = 1 − sum; omit ⇒ 20% each | 30/30/20/10 |
 | `tenor_by_index` | curve per contract (total-per-contract form only) | IH→M1, IF→M2, IC→Q1, IM→Q2 |
 | `stress_threshold_usd` | loss threshold (or `stress_threshold_pct`) | 5 m (5% of stock) |
 
 Give the futures book in **one** of the two forms: with the per-tenor matrix each open position is
 its own borrow leg (own dte, tenor bucket, borrow), while the bucket delta is the sum of its legs.
-If a file carries both, the totals must equal the tenor sums.
+If `CONFIG` carries both, the totals must equal the tenor sums.
 
-Tests: `python -m unittest discover -s tests -v` → 47 OK.
+One-off overrides without touching `CONFIG`: `--futures-by-tenor "IF.M1=-5000000"`,
+`--threshold-pct 4`, `--borrow-set core`.
+
+Tests: `python -m unittest discover -s tests -v` → 39 OK.
 
 ### 3. Scenarios
 
@@ -164,31 +166,29 @@ Small Caps 只有现货、没有对应期货，所以小盘杀跌全靠 delta �
 
 ```powershell
 cd D:\quant\portfolio_stress
-python portfolio_stress.py --config params.json --out outputs\demo   # 用参数文件跑
-python portfolio_stress.py --no-files                               # 只打印控制台
-python portfolio_stress.py --help                                   # 每个字段都对应一个命令行参数
+python portfolio_stress.py --out outputs\demo     # 跑 1,689 个情景并写三份报告
+python portfolio_stress.py --no-files             # 只打印控制台
+python portfolio_stress.py --help                 # CONFIG 里每个字段都对应一个命令行参数
 ```
 
-**推荐把参数放在独立 JSON 文件里。** 每次运行前只改 `params.json`，再跑
-`--config params.json` 即可，这次测算完全由该文件复现：
+所有输入都在 `portfolio_stress.py` 顶部的 `CONFIG` 字典里（搜索 `# EDIT HERE`）。改这个字典、
+直接运行即可——没有额外的配置文件要维护。它本身就是 Python 代码，所以注释和 `_` 千分位分隔符都能用：
 
-```json
-{
-  "valuation_date": "2026-12-09",
-  "expiries": {"M1": "2026-12-18", "M2": "2027-01-15", "Q1": "2027-03-19", "Q2": "2027-06-18"},
-  "stock_inventory": 100000000,
-  "futures_notional_by_tenor": {
-    "IH": {"M1": -20000000},
-    "IF": {"M1": -5000000, "M2": -15000000, "Q1": -15000000, "Q2": -15000000}
-  },
-  "allocation": {"SSE50": 0.30, "CSI300": 0.30, "CSI500": 0.20, "CSI1000": 0.10},
-  "stress_threshold_pct": 5
+```python
+CONFIG = {
+    "valuation_date": "2026-12-09",
+    "expiries": {"M1": "2026-12-18", "M2": "2027-01-15",
+                 "Q1": "2027-03-19", "Q2": "2027-06-18"},
+    "stock_inventory": 100_000_000,
+    "futures_notional_by_tenor": {          # 每个品种、每个期限一个名义
+        "IH": {"M1": -20_000_000},
+        "IF": {"M1": -5_000_000, "M2": -15_000_000,
+               "Q1": -15_000_000, "Q2": -15_000_000},
+    },
+    "allocation": {"SSE50": 0.30, "CSI300": 0.30, "CSI500": 0.20, "CSI1000": 0.10},
+    "stress_threshold_pct": 5,
 }
 ```
-
-JSON 会覆盖文件内的 `CONFIG`：没写的字段保持默认，写了的以 JSON 为准；**写错字段名会直接报错**
-（不会悄悄忽略）。临时改一两个数可以叠加命令行参数，例如 `--futures-by-tenor "IF.M1=-5000000,..."`、
-`--threshold-pct 4`。
 
 | 字段 | 含义 | 默认 |
 |---|---|---|
@@ -204,7 +204,10 @@ JSON 会覆盖文件内的 `CONFIG`：没写的字段保持默认，写了的以
 期货头寸**二选一**录入：按期限矩阵录入时，每个持仓都是独立的一条 borrow 腿（各自的 dte、
 tenor bucket、borrow），桶内 delta 取各腿之和；如果两种都写，总额必须等于各期限之和，否则直接报错。
 
-测试：`python -m unittest discover -s tests -v`，47 项全绿。
+不改 `CONFIG`、临时改一两个数：`--futures-by-tenor "IF.M1=-5000000"`、`--threshold-pct 4`、
+`--borrow-set core` 等。
+
+测试：`python -m unittest discover -s tests -v`，39 项全绿。
 
 ### 3. 情景定义
 
